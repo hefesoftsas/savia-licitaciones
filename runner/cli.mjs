@@ -110,6 +110,21 @@ Usa --config RUTA para indicar otro archivo de configuración.
     if (report.checks.some(check => check.status === 'error')) process.exitCode = 1;
     return;
   }
+  if (command === 'service-install' || command === 'service-remove') {
+    const {installUserService,removeUserService} = await import('./user-service.mjs');
+    if (consoleProfile && process.platform !== 'darwin') throw new Error('El inicio automático del runner de consola está disponible en macOS.');
+    const options = {cli:fileURLToPath(import.meta.url),config:configPath,profile:consoleProfile ? 'console' : undefined};
+    if (command === 'service-install') {
+      const release = await (await import('./runner-lock.mjs')).acquireRunnerLock(configPath);
+      await release();
+      await installUserService(options);
+      process.stdout.write('Runner iniciado para esta sesión y configurado para iniciar al entrar. Usa service-remove para detenerlo y retirarlo.\n');
+    } else {
+      await removeUserService(options);
+      process.stdout.write('Inicio automático del runner retirado.\n');
+    }
+    return;
+  }
   let accessConfig;
   try { accessConfig = JSON.parse(await readFile(configPath, 'utf8')); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -150,21 +165,6 @@ Usa --config RUTA para indicar otro archivo de configuración.
     const {captureAccountComponents}=await import('./account-components-capture.mjs');
     const result=await captureAccountComponents({server:serverUrl(config.server),token:config.token,destination,onProgress:name=>process.stdout.write(`Capturado: ${name}.\n`)});
     process.stdout.write(`Captura parcial creada. Componentes omitidos: ${result.omitted.join(', ')}. No es un respaldo completo.\n`);
-    return;
-  }
-  if (command === 'service-install' || command === 'service-remove') {
-    const {installUserService,removeUserService} = await import('./user-service.mjs');
-    if (consoleProfile && process.platform !== 'darwin') throw new Error('El inicio automático del runner de consola está disponible en macOS.');
-    const options = {cli:fileURLToPath(import.meta.url),config:configPath,profile:consoleProfile ? 'console' : undefined};
-    if (command === 'service-install') {
-      const release = await (await import('./runner-lock.mjs')).acquireRunnerLock(configPath);
-      await release();
-      await installUserService(options);
-      process.stdout.write('Runner iniciado para esta sesión y configurado para iniciar al entrar. Usa service-remove para detenerlo y retirarlo.\n');
-    } else {
-      await removeUserService(options);
-      process.stdout.write('Inicio automático del runner retirado.\n');
-    }
     return;
   }
   if (['read-account-preferences', 'capture-account-preferences', 'restore-account-preferences'].includes(command)) {

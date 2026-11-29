@@ -51,6 +51,7 @@ test('el paquete de macOS instala un comando de consola con su runtime y enlaces
   const nativeArchitecture = process.arch === 'arm64' ? 'arm64' : 'x86_64';
   const distribution = await readFile(join(expanded, 'Distribution'), 'utf8');
   assert.ok(distribution.includes(`hostArchitectures="${nativeArchitecture}"`));
+  assert.match(distribution, /<os-version min="15\.0"\s*\/>/);
 
   const installed = join(temporary, 'usr/local');
   const wrapper = join(installed, 'bin/savia-runner');

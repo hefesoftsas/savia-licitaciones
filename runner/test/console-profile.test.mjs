@@ -93,6 +93,26 @@ test('la ayuda de consola muestra las operaciones y sale correctamente', async t
   assert.match(result.output, /savia-runner service-install/);
 });
 
+test('la consola puede retirar el LaunchAgent con un emparejamiento dañado', {
+  skip: process.platform !== 'darwin',
+}, async t => {
+  const { home, env, config } = await createHome(t);
+  const service = join(home, 'Library', 'LaunchAgents', 'com.savia.runner.console.plist');
+  const executable = join(home, 'bin', 'launchctl');
+  await mkdir(dirname(config), { recursive: true });
+  await mkdir(dirname(service), { recursive: true });
+  await mkdir(dirname(executable));
+  await writeFile(config, '{');
+  await writeFile(service, '<!-- Savia runner console user service; managed by Savia -->');
+  await writeFile(executable, '#!/bin/sh\n[ "$1" = bootout ]\n', { mode: 0o755 });
+  env.PATH = `${dirname(executable)}:${env.PATH}`;
+
+  const result = await runCli(env, ['service-remove']).exit;
+  assert.equal(result.status, 0, result.output);
+  await assert.rejects(readFile(service), { code: 'ENOENT' });
+  assert.equal(await readFile(config, 'utf8'), '{');
+});
+
 test('la consola entrega actividad a Savia sin reclamar descargas SECOP ni mostrar el protocolo', { timeout: 15_000 }, async t => {
   const { env, config } = await createHome(t);
   const claims = [];

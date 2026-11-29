@@ -4,7 +4,7 @@ Savia Runner Consola conecta un Mac a Savia para procesar trabajos desde Termina
 
 ## Instalar
 
-Descarga el `.pkg` y `SHA256SUMS.txt` desde la publicación **Savia Runner Consola** en [GitHub Releases](https://github.com/hefesoftsas/savia-licitaciones/releases). Elige `mac-arm64` para Apple Silicon y `mac-x64` para Intel. Puedes consultar la arquitectura con `uname -m`. Los instaladores se prueban en macOS 15.
+Se requiere macOS 15 o posterior. Descarga el `.pkg` y `SHA256SUMS.txt` de la publicación **Savia Runner Consola**. Elige `mac-arm64` para Apple Silicon y `mac-x64` para Intel. Puedes consultar la arquitectura con `uname -m`. [GitHub Releases](https://github.com/hefesoftsas/savia-licitaciones/releases)
 
 En la carpeta de descarga, verifica el instalador y ejecútalo desde Terminal. Este ejemplo usa la versión 0.1.0 para Apple Silicon.
 

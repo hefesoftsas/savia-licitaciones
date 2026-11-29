@@ -104,7 +104,10 @@ try {
 
   const requirements = join(temporary, 'requirements.plist');
   await writeFile(requirements, `<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict><key>arch</key><array><string>${nodeArchitecture}</string></array></dict></plist>
+<plist version="1.0"><dict>
+<key>arch</key><array><string>${nodeArchitecture}</string></array>
+<key>os</key><array><string>15.0</string></array>
+</dict></plist>
 `);
   const archive = join(temporary, 'Savia Runner.pkg');
   execFileSync('/usr/bin/productbuild', [
