@@ -752,6 +752,9 @@
 .web-runner-steps p { line-height: 1.6; margin: 8px 0 14px; font-size: 14px; }
 .web-runner-download { margin-top: 14px; }
 .web-runner-download-status { font-size: 13px!important; margin-top: 10px; padding: 8px 12px; border: 1px solid var(--web-border); border-radius: 6px; background: var(--web-subtle-bg); color: var(--web-muted); width: fit-content; }
+.web-runner-console { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--web-border); }
+.web-runner-console h4 { margin: 0; font-size: 14px; font-weight: 600; }
+.web-runner-console pre { margin: 10px 0 0; padding: 10px 12px; border-radius: 6px; background: var(--web-subtle-bg); color: var(--web-text); font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 .web-runner-copy select, .web-narrow select { max-width: 380px; }
 .web-runner-copy { display: grid; gap: 6px; margin: 12px 0; font-size: 12px; }
 .web-runner-copy > div { display: flex; border: 1px solid var(--web-border); border-radius: 6px; padding: 2px; }
