@@ -25,11 +25,15 @@ import {isMainThread,parentPort,workerData} from 'node:worker_threads';
 
 const args = process.argv.slice(2);
 const command = args.shift();
+const consoleProfile = process.env.SAVIA_RUNNER_PROFILE === 'console';
 function option(name, fallback) {
   const index = args.indexOf(name);
   return index < 0 ? fallback : args[index + 1];
 }
-const configPath = resolve(option('--config', join(homedir(), '.savia', 'runner.json')));
+const defaultConfig = consoleProfile
+  ? join(homedir(), 'Library', 'Application Support', 'Savia Runner', 'runner.json')
+  : join(homedir(), '.savia', 'runner.json');
+const configPath = resolve(option('--config', defaultConfig));
 
 async function transferOpportunityTracking(server, token, requestId, tracking) {
   if (!tracking) return 'absent';
@@ -83,6 +87,29 @@ async function post(url, body, token) {
 }
 
 async function main() {
+  if (consoleProfile && (!command || ['help', '--help', '-h'].includes(command))) {
+    process.stdout.write(`Savia Runner de consola
+
+  savia-runner pair --server URL [--name NOMBRE]  Conecta este equipo
+  savia-runner doctor                           Comprueba la instalación
+  savia-runner heartbeat                        Comprueba la conexión
+  savia-runner run                              Atiende la cola hasta Ctrl+C
+  savia-runner run-once                         Procesa como máximo una tarea
+  savia-runner service-install                  Inicia el runner al entrar en macOS
+  savia-runner service-remove                   Detiene y retira el inicio automático
+
+Usa --config RUTA para indicar otro archivo de configuración.
+`);
+    return;
+  }
+  if (command === 'doctor') {
+    const {inspectRunner} = await import('./doctor.mjs');
+    const report = await inspectRunner({root:resolve(dirname(fileURLToPath(import.meta.url)), '..'),configPath});
+    for (const check of report.checks) process.stdout.write(`${check.status === 'ok' ? 'OK' : check.status === 'warning' ? 'AVISO' : 'ERROR'}: ${check.message}\n`);
+    process.stdout.write('Diagnóstico local: no verifica conexión, credenciales con el proveedor ni ejecución completa.\n');
+    if (report.checks.some(check => check.status === 'error')) process.exitCode = 1;
+    return;
+  }
   let accessConfig;
   try { accessConfig = JSON.parse(await readFile(configPath, 'utf8')); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -127,7 +154,8 @@ async function main() {
   }
   if (command === 'service-install' || command === 'service-remove') {
     const {installUserService,removeUserService} = await import('./user-service.mjs');
-    const options = {cli:fileURLToPath(import.meta.url),config:configPath};
+    if (consoleProfile && process.platform !== 'darwin') throw new Error('El inicio automático del runner de consola está disponible en macOS.');
+    const options = {cli:fileURLToPath(import.meta.url),config:configPath,profile:consoleProfile ? 'console' : undefined};
     if (command === 'service-install') {
       const release = await (await import('./runner-lock.mjs')).acquireRunnerLock(configPath);
       await release();
@@ -137,14 +165,6 @@ async function main() {
       await removeUserService(options);
       process.stdout.write('Inicio automático del runner retirado.\n');
     }
-    return;
-  }
-  if (command === 'doctor') {
-    const {inspectRunner} = await import('./doctor.mjs');
-    const report = await inspectRunner({root:resolve(dirname(fileURLToPath(import.meta.url)), '..'),configPath});
-    for (const check of report.checks) process.stdout.write(`${check.status === 'ok' ? 'OK' : check.status === 'warning' ? 'AVISO' : 'ERROR'}: ${check.message}\n`);
-    process.stdout.write('Diagnóstico local: no verifica conexión, credenciales con el proveedor ni ejecución completa.\n');
-    if (report.checks.some(check => check.status === 'error')) process.exitCode = 1;
     return;
   }
   if (['read-account-preferences', 'capture-account-preferences', 'restore-account-preferences'].includes(command)) {
@@ -554,7 +574,7 @@ async function main() {
   if (command === 'pair') {
     if (await hasOutboxFiles(`${configPath}.outbox`) || await hasOutboxFiles(`${configPath}.drafts`) || await hasOutboxFiles(`${configPath}.artifact-meta`) || await hasArtifactOutboxFiles(`${configPath}.artifacts`)) throw new Error('Hay resultados o etapas técnicas pendientes o rechazados; expórtalos y retíralos antes de volver a emparejar.');
     const server = serverUrl(option('--server', ''));
-    const name = option('--name', hostname());
+    const name = option('--name', consoleProfile ? hostname().slice(0, 110) + ' (consola)' : hostname());
     if(process.stdin.isTTY)process.stdout.write('Pega el código de conexión y pulsa Enter: ');
     let code = '';
     for await (const chunk of process.stdin) { const text=chunk.toString('utf8'),end=text.indexOf('\n');code+=end<0?text:text.slice(0,end);if(code.length>4096)throw new Error('El código de conexión no es válido.');if(end>=0)break; }
@@ -593,7 +613,6 @@ async function main() {
     const { createFeasibilityAnalysisHandler } = await import('./feasibility-analysis.mjs');
     const { createFeasibilityExtractHandler } = await import('./feasibility-extract.mjs');
     const { createFeasibilityExportHandler } = await import('./feasibility-export.mjs');
-    const { createSecopZipHandler } = await import('./secop-zip.mjs');
     const { createWordExportHandler, resolvePackagedHelper } = await import('./technical-plan-export.mjs');
     const {renderWordFormatPreview}=await import('./word-format-preview.mjs');
     const config = JSON.parse(await readFile(configPath, 'utf8'));
@@ -602,7 +621,11 @@ async function main() {
     const draftOutbox = createOutbox({ directory: `${configPath}.drafts`, server, runnerId: config.runnerId, token: config.token });
     const artifactOutbox = createArtifactOutbox({ directory: `${configPath}.artifacts`, server, runnerId: config.runnerId, token: config.token });
     const artifactMetaOutbox = createOutbox({ directory: `${configPath}.artifact-meta`, server, runnerId: config.runnerId, token: config.token });
-    const handlers = { 'secop.import-zip': createSecopZipHandler(), 'feasibility.extract-sources': createFeasibilityExtractHandler(), 'feasibility.export-word': createFeasibilityExportHandler(), 'economic-offer.calculate': payload => economicOffer.calculateOffer(payload.draft), 'duplicate-check.analyze': createDuplicateJobHandler() };
+    const handlers = { 'feasibility.extract-sources': createFeasibilityExtractHandler(), 'feasibility.export-word': createFeasibilityExportHandler(), 'economic-offer.calculate': payload => economicOffer.calculateOffer(payload.draft), 'duplicate-check.analyze': createDuplicateJobHandler() };
+    if (!consoleProfile) {
+      const { createSecopZipHandler } = await import('./secop-zip.mjs');
+      handlers['secop.import-zip'] = createSecopZipHandler();
+    }
     if (resolvePackagedHelper(resolve(dirname(fileURLToPath(import.meta.url)), '..'))) { handlers['blind-check.inspect'] = createBlindJobHandler(); handlers['blind-check.fix'] = createBlindFixJobHandler(); handlers['blind-check.fix-report'] = createBlindFixJobHandler(); handlers['proposal-review.apply-suggestions'] = createProposalSuggestionsHandler(); if (isTenderChatAvailable()) handlers['blind-check.fix-ai'] = createBlindFixJobHandler(); handlers['technical-plan.export-word'] = createWordExportHandler(); handlers['word-format.preview'] = async (payload,context) => {const result=await renderWordFormatPreview(payload.format,{language:payload.language,signal:context.signal});return {docx:Buffer.from(result.bytes).toString('base64')};}; if (isTenderChatAvailable()) handlers['technical-plan.extract-template'] = createTemplateExtractionHandler(); }
     if (isTenderChatAvailable()) { handlers['feasibility.generate-content'] = createFeasibilityContentHandler(); handlers['feasibility.generate-parameters'] = createFeasibilityParametersHandler(); handlers['feasibility.generate-outline'] = createFeasibilityOutlineHandler(); handlers['feasibility.analyze'] = createFeasibilityAnalysisHandler(); handlers['bid-evaluation.analyze'] = createBidEvaluationJobHandler(); handlers['rejection-check.extract'] = createRejectionJobHandler(); handlers['rejection-check.analyze'] = createRejectionJobHandler(); handlers['tender-chat.send'] = createTenderChatHandler(); handlers['technical-plan.generate-section'] = createTechnicalPlanHandler(); handlers['technical-plan.generate-batch'] = createTechnicalPlanBatchHandler(); handlers['technical-plan.analyze'] = createTechnicalAnalysisHandler(); handlers['technical-plan.generate-roots'] = createOutlineRootsHandler(); handlers['technical-plan.generate-facts'] = createGlobalFactsHandler(); handlers['technical-plan.expand-outline'] = createOutlineExpandHandler(); handlers['rup.analyze'] = createRupAnalysisHandler(); handlers['company-dossier.extract'] = createCompanyDossierHandler(); handlers['opportunity.analyze'] = createOpportunityAnalysisHandler(); handlers['knowledge.analyze'] = createKnowledgeAnalysisHandler(); handlers['requirements.suggest'] = createRequirementSuggestionsHandler(); }
     else process.stderr.write('Faltan las herramientas locales de Pi; las consultas de documentos permanecerán en espera.\n');
@@ -617,12 +640,20 @@ async function main() {
       if(recoveredArtifacts.delivered)process.stdout.write(`Copias recuperadas: ${recoveredArtifacts.delivered}.\n`);
       if(recoveredArtifacts.rejected.length)process.stderr.write(`Se conservaron ${recoveredArtifacts.rejected.length} copias para exportación manual.\n`);
     };
-    const execute=()=>runOnce({ server, token: config.token, handlers, outbox, draftOutbox, artifactOutbox, artifactMetaOutbox, renewIntervalMs: 3000, captureConsole: true, onActivity: event => protocolWrite(JSON.stringify({type:'savia-activity',...event})+'\n'), onWarning: message => process.stderr.write(`${message}\n`) });
+    const execute = () => runOnce({
+      server, token: config.token, handlers, outbox, draftOutbox, artifactOutbox, artifactMetaOutbox,
+      renewIntervalMs: 3000,
+      captureConsole: true,
+      onActivity: consoleProfile ? undefined : event => protocolWrite(JSON.stringify({type:'savia-activity',...event})+'\n'),
+      onWarning: message => process.stderr.write(`${message}\n`),
+    });
     if (command === 'run-once') {
       if(isMainThread||!workerData?.saviaPoolSlot)await recover();
       const outcome = await execute();
       if(!isMainThread&&workerData?.saviaPoolSlot)parentPort?.postMessage({type:'savia-slot-result',outcome});
-      process.stdout.write(outcome.state === 'idle' ? 'No hay tareas compatibles.\n' : `Tarea ${outcome.state}.\n`);
+      if (!consoleProfile || isMainThread || !workerData?.saviaPoolSlot) {
+        process.stdout.write(outcome.state === 'idle' ? 'No hay tareas compatibles.\n' : `Tarea ${outcome.state}.\n`);
+      }
       if (outcome.state === 'failed') process.exitCode = 1;
       return;
     }
@@ -642,6 +673,7 @@ async function main() {
     const shutdown = () => {stop.abort();scheduler.stop();cleanupScheduler.stop();};
     process.once('SIGINT', shutdown);
     process.once('SIGTERM', shutdown);
+    if (consoleProfile) process.stdout.write('Runner de consola activo. Pulsa Ctrl+C para detenerlo.\n');
     try {
       let fatal;
       await runWorkerPool({signal:stop.signal,run:()=>runIsolatedWorker({cli:fileURLToPath(import.meta.url),configPath,cloudflareAccess:access,stdout:{write:protocolWrite},stderr:process.stderr}),recover,intervalOverride:interval,wait:ms=>previewWake.wait(ms),

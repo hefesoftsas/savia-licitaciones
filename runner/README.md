@@ -1,5 +1,7 @@
 # Runner local de Savia: emparejamiento inicial
 
+Para instalar el runner de consola en macOS, consulta [Savia Runner Consola](macos/README.md).
+
 Esta utilidad es una primera pieza del runner. Puede emparejarse, comprobar conexión y ejecutar trabajos compatibles; admite el cálculo de oferta económica y una primera consulta de licitación con Pi. Aún no está lista para producción.
 
 Con la API local en marcha y un código generado por `POST /api/runner-pairings`, ejecuta:

@@ -137,6 +137,31 @@ test('instala y retira solo sus propios archivos y no sobrescribe otros',{timeou
   await mkdir(dirname(file),{recursive:true});await writeFile(file,'contenido ajeno');await assert.rejects(removeUserService(options),/propio/i);assert.equal(await readFile(file,'utf8'),'contenido ajeno');
  }finally{await rm(root,{recursive:true,force:true});}
 });
+test('el perfil de consola macOS instala y retira su propio LaunchAgent', async t => {
+ const home = await mkdtemp(join(tmpdir(), 'savia-console-service-'));
+ t.after(() => rm(home, { recursive: true, force: true }));
+ const config = join(home, 'runner.json');
+ await writeFile(config, JSON.stringify({ server: 'https://example.test', runnerId: 'console', token: 'secret' }));
+ const calls = [];
+ const options = { platform: 'darwin', home, uid: 501, node: '/node', cli: '/runner/cli.mjs', config, exec: async (...args) => calls.push(args) };
+ const legacy = await installUserService(options);
+ const consoleOptions = { ...options, profile: 'console' };
+ const service = await installUserService(consoleOptions);
+ assert.equal(service, join(home, 'Library', 'LaunchAgents', 'com.savia.runner.console.plist'));
+ const definition = await readFile(service, 'utf8');
+ assert.match(definition, /<key>Label<\/key><string>com\.savia\.runner\.console<\/string>/);
+ assert.match(definition, /<key>SAVIA_RUNNER_PROFILE<\/key><string>console<\/string>/);
+ assert.match(definition, /Library\/Logs\/Savia Runner\/runner\.log/);
+ assert.doesNotMatch(definition, /secret/);
+ await removeUserService(consoleOptions);
+ await assert.rejects(readFile(service), { code: 'ENOENT' });
+ assert.match(await readFile(legacy, 'utf8'), /<string>com\.savia\.runner<\/string>/);
+ assert.deepEqual(calls, [
+  ['launchctl', ['bootstrap', 'gui/501', legacy]],
+  ['launchctl', ['bootstrap', 'gui/501', service]],
+  ['launchctl', ['bootout', 'gui/501', service]],
+ ]);
+});
 test('no instala sin emparejamiento y revierte un fallo de registro',{timeout:10000},async()=>{
  const root=await mkdtemp(join(tmpdir(),'savia-service-'));try{const config=join(root,'runner.json'),calls=[];const options={platform:'linux',home:root,node:'/node',cli:'/runner/cli.mjs',config,exec:async(c,a)=>{calls.push([c,a]);if(a.includes('enable'))throw Error('failed');}};
   await assert.rejects(installUserService(options),/conecta/i);assert.equal(calls.length,0);await writeFile(config,JSON.stringify({server:'https://example.test',runnerId:'r',token:'secret'}));await assert.rejects(installUserService(options),/failed/);await assert.rejects(readFile(join(root,'.config','systemd','user','savia-runner.service')),{code:'ENOENT'});assert.ok(calls.some(([,args])=>args.includes('disable')));

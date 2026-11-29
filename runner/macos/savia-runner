@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+
+runtime=$(CDPATH='' cd -P -- "$(dirname -- "$0")/../lib/savia-runner" && pwd -P)
+export SAVIA_RUNNER_PROFILE=console
+exec "$runtime/bin/node" "$runtime/runner/cli.mjs" "$@"
