@@ -35,7 +35,7 @@ export const AUTOPILOT_MILESTONES = [
   {
     id: 'draft',
     index: 3,
-    stages: ['draft', 'word', 'economic'],
+    stages: ['draft', 'word', 'economic', 'envelopes'],
     label: { es: 'Borrador Word', en: 'Word draft' },
   },
 ];
@@ -49,6 +49,7 @@ export const STAGE_LABELS = {
   facts: { es: 'Datos clave de la oferta', en: 'Key proposal facts' },
   draft: { es: 'Redacción de capítulos', en: 'Chapter drafting' },
   economic: { es: 'Formulario de oferta económica', en: 'Economic offer form' },
+  envelopes: { es: 'Generación de sobres A, B y C', en: 'Generating envelopes A, B and C' },
   word: { es: 'Generación del borrador Word', en: 'Word draft export' },
 };
 
@@ -392,7 +393,7 @@ export function computeAutopilotProgress(preparation) {
   if (preparation.status === 'ready') {
     return { percent: 100, stageNumber: totalStages, completedStages: totalStages, totalStages, state: 'ready' };
   }
-  const idxRaw = BACKEND_STAGES.indexOf(preparation.stage==='economic'?'word':preparation.stage);
+  const idxRaw = BACKEND_STAGES.indexOf(['economic','envelopes'].includes(preparation.stage)?'word':preparation.stage);
   const idx = idxRaw < 0 ? 0 : idxRaw;
   let sub = 0;
   if (preparation.status === 'running') {

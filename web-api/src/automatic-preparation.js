@@ -6,9 +6,12 @@ import { globalFacts } from './global-facts.js';
 import { handleUserJobs } from './jobs.js';
 import { detectTechnicalScore } from '../../client/src/features/web/technical-score-detection.mjs';
 import { hasPendingFacts } from '../../client/src/features/web/preparation-readiness.mjs';
+import { readProjectTenderCountry } from './projects.js';
+import { envelopeSourcesSql } from './spain-envelope-sources.js';
+import spainTemplates from '../../client/electron/services/spainTemplates.cjs';
 
 const categories = ['project-overview', 'technical-score', 'response-requirements'];
-const stages = [...categories, 'chapters', 'outline', 'facts', 'draft', 'word', 'economic'];
+const stages = [...categories, 'chapters', 'outline', 'facts', 'draft', 'word', 'economic', 'envelopes'];
 const publicState = (row, activeJob = null) => row ? { status:row.status, stage:row.status==='ready'?'word':stages[row.stage] || 'word', reason:row.reason, runId:row.run_id, wordId:row.word_id, ...(row.economic_word_id ? {economicId:row.economic_word_id} : {}), activeJob } : null;
 const error = (code, status) => Response.json({error:code},{status});
 const readState = (env, owner, project) => env.DB.prepare('SELECT * FROM project_automatic_preparation WHERE owner_id=? AND project_id=?').bind(owner,project).first();
@@ -16,6 +19,12 @@ const readState = (env, owner, project) => env.DB.prepare('SELECT * FROM project
 async function readPublicState(env, owner, project) {
   const row = await readState(env, owner, project);
   if (!row) return null;
+  if (row.status==='ready' && (await readProjectTenderCountry(env,owner,project))?.country==='ES') {
+    const latest = await env.DB.prepare(`SELECT j.id,json_extract(j.payload_json,'$.sourceWordId') AS source_word_id,(${envelopeSourcesSql('j')}) AS current FROM jobs j JOIN job_artifacts a ON a.job_id=j.id
+      WHERE j.owner_id=? AND j.project_id=? AND j.kind='technical-plan.export-envelopes' AND j.state='succeeded' AND a.deleted_at IS NULL
+      ORDER BY current DESC,j.rowid DESC LIMIT 1`).bind(owner,project).first();
+    return {...publicState(row),spainEnvelopes:true,...(latest?.current ? {envelopeId:latest.id,wordId:latest.source_word_id ?? row.word_id} : latest ? {envelopeStale:true} : {})};
+  }
   const key = `prepare:${row.run_id}:${row.stage}:${row.attempt}`;
   const job = row.status!=='ready' && row.stage < stages.length
     ? await env.DB.prepare('SELECT id,kind,state,progress FROM jobs WHERE owner_id=? AND project_id=? AND client_request_id=?').bind(owner, project, key).first()
@@ -131,8 +140,8 @@ async function advancePreparation(env, owner, project) {
   const queue = async (kind,payload,credential=credentialId) => await stillRunning() && run('POST','jobs',{kind,credentialId:credential,payload},handleUserJobs);
   const get = (path,handler) => run('GET',path,null,handler,project);
   const post = async (path,handler,data,...args) => await stillRunning() && run('POST',path,data,handler,project,...args);
-  const next = async ({batchId=null,wordId=null,economicId=null,ready=false}={}) => env.DB.prepare(`UPDATE project_automatic_preparation SET stage=stage+1,attempt=0,batch_id=COALESCE(?,batch_id),word_id=COALESCE(?,word_id),
-    economic_word_id=COALESCE(?,economic_word_id), status=CASE WHEN ? THEN 'ready' ELSE status END WHERE project_id=? AND lock_id=? AND status='running'`).bind(batchId,wordId,economicId,Number(ready),project,lock).run();
+  const next = async ({batchId=null,wordId=null,economicId=null,advance=1,ready=false}={}) => env.DB.prepare(`UPDATE project_automatic_preparation SET stage=stage+?,attempt=0,batch_id=COALESCE(?,batch_id),word_id=COALESCE(?,word_id),
+    economic_word_id=COALESCE(?,economic_word_id),status=CASE WHEN ? THEN 'ready' ELSE status END WHERE project_id=? AND lock_id=? AND status='running'`).bind(advance,batchId,wordId,economicId,Number(ready),project,lock).run();
   const block = async reason => env.DB.prepare("UPDATE project_automatic_preparation SET status='blocked',reason=? WHERE project_id=? AND lock_id=? AND status='running'").bind(reason,project,lock).run();
   try {
     const job = await env.DB.prepare('SELECT id,state,result_json FROM jobs WHERE owner_id=? AND project_id=? AND client_request_id=?').bind(owner,project,key).first();
@@ -184,9 +193,14 @@ async function advancePreparation(env, owner, project) {
       return;
     }
     const {analyses}=await get('technical-analyses',technicalAnalysis);
-    const parsedRules=readBidDocumentRules(analyses.find(item=>item.category==='response-requirements'&&item.current)?.content);
+    const spain = plan.spainEnvelopes === true;
+    const parsedRules=readBidDocumentRules(analyses.find(item=>item.category==='response-requirements'&&item.current)?.content,{requireEconomicAnnex:!spain});
     let rules = parsedRules;
-    if (bidDocumentRules?.separate === false) {
+    if (spain) {
+      const pageLimit=hasPageLimitOverride ? settings.pageLimitOverride : (bidDocumentRules?.pageLimit ?? parsedRules?.pageLimit);
+      rules={...(pageLimit ? {pageLimit} : {}),...(parsedRules?.format ? {format:parsedRules.format} : {})};
+      if (stage===8) return await next();
+    } else if (bidDocumentRules?.separate === false) {
       rules = null;
     } else if (bidDocumentRules?.separate === true || (parsedRules && !parsedRules.incomplete)) {
       const effectivePageLimit = hasPageLimitOverride
@@ -206,11 +220,11 @@ async function advancePreparation(env, owner, project) {
       return;
     }
     if (rules?.incomplete || (stage===8 && !rules)) return await block('bid_document_rules_incomplete');
+    const leaves=rules ? technicalLeaves(plan.outline) : null;
     if (stage===6) {
       if (!job) {
         const hasEmptyLeaf=nodes=>nodes.some(node=>node.children?.length?hasEmptyLeaf(node.children):!node.content?.trim());
-        const leaves=rules ? technicalLeaves(plan.outline) : null;
-        if (leaves && !leaves.length) return await block('technical_chapters_missing');
+        if (leaves && !leaves.length) return spain ? await next() : await block('technical_chapters_missing');
         if (leaves ? !leaves.some(node=>!node.content?.trim()) : !hasEmptyLeaf(plan.outline)) return await next();
         const budget=rules?.pageLimit ? Math.max(80,Math.floor(rules.pageLimit*210/leaves.length)) : null;
         const instructions=rules && (language==='en'
@@ -221,12 +235,15 @@ async function advancePreparation(env, owner, project) {
       if (job.state!=='succeeded') return await block('task_failed');
       return await next({batchId:job.id});
     }
+    if (stage===7 && spain && !job && !leaves.length) return await next({advance:2});
+    if (!job && stage===9 && spain) return await queue('technical-plan.export-envelopes',{planVersion:plan.version,language,pageLimit:rules.pageLimit ?? null,format:rules.format,...(row.batch_id ? {draftBatchId:row.batch_id} : {})},null);
     if (!job && stage===8 && rules) return await queue('technical-plan.export-word',{planVersion:plan.version,language,bidDocument:'economic',economicAnnex:rules.economicAnnex,fileIds},null);
     if (!job) return await queue('technical-plan.export-word',{planVersion:plan.version,language,
       ...(rules ? {bidDocument:'technical',pageLimit:rules.pageLimit,format:rules.format} : {}),
+      ...(spain ? {exportFormat:spainTemplates.SPAIN_EXPORT_TEMPLATES[0].config} : {}),
       ...(row.batch_id ? {draftBatchId:row.batch_id} : {})},null);
     if (job.state!=='succeeded') {
-      if (stage === 7) {
+      if (stage === 7 || stage === 9) {
         let message = '';
         try { message = JSON.parse(job.result_json || '{}').message || ''; } catch {}
         if (/tiene \d+ páginas y el pliego permite \d+|has \d+ pages and the tender allows \d+/i.test(message)) {
@@ -237,7 +254,9 @@ async function advancePreparation(env, owner, project) {
     }
     const artifact=await env.DB.prepare('SELECT id FROM job_artifacts WHERE job_id=? AND deleted_at IS NULL').bind(job.id).first();
     if (!artifact) return await block('draft_unavailable');
-    await next(stage===8 ? {economicId:job.id,ready:true} : {wordId:job.id,ready:!rules});
+    if (stage===9) return await next({ready:true});
+    if (stage===8) return await next({economicId:job.id,ready:true});
+    await next({wordId:job.id,advance:spain ? 2 : 1,ready:!rules});
   } catch (cause) {
     if (cause?.workflowReason) {
       await block(cause.workflowReason);

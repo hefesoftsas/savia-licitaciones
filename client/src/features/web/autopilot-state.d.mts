@@ -18,6 +18,9 @@ export interface AutopilotPreparation {
   runId: string;
   wordId: string | null;
   economicId?: string;
+  envelopeId?: string;
+  spainEnvelopes?: boolean;
+  envelopeStale?: boolean;
   activeJob?: AutopilotActiveJob | null;
 }
 

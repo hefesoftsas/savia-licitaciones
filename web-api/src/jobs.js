@@ -1,4 +1,6 @@
-import {validTechnicalFormat} from './bid-document-rules.js';
+import {readBidDocumentRules,validTechnicalFormat} from './bid-document-rules.js';
+import {readProjectTenderCountry} from './projects.js';
+import {envelopeSourcesSql,readEnvelopeWord} from './spain-envelope-sources.js';
 import {projectFeasibilityAnalysisSourcesGuard} from './project-feasibility-analysis.js';
 import {loadBatchWordPreview} from './batch-word-preview.js';
 import {validActivity} from '../../runner/job-activity.mjs';
@@ -21,7 +23,7 @@ import { analysisCategories } from './technical-analysis.js';
 import { captureOutlineSources, outlineGuard, outlineSnapshotCurrent, expandedOutlineGuard } from './outline-sources.js';
 import { accountView, expireAccountJobs } from './account-jobs.js';
 import { cleanupCompanyDossierFiles } from './company-dossier.js';
-import { captureRequirementSources, sourceGuard } from './requirement-sources.js';
+import { captureRequirementSources, sameRequirementSources, sourceGuard } from './requirement-sources.js';
 import exportDefaults from '../../client/electron/services/exportFormatDefaults.cjs';
 
 const leaseDurationMs = 60_000;
@@ -32,7 +34,7 @@ function view(row) {
   return { id: row.id, projectId: row.project_id, kind: row.kind, credentialId: row.credential_id, payload: JSON.parse(row.payload_json), state: row.state,
     result: row.result_json === null ? null : JSON.parse(row.result_json), progress: row.state === 'running' ? row.progress ?? null : null, createdAt: row.created_at, updatedAt: row.updated_at,
     ...(row.kind === 'technical-plan.generate-batch' && row.batch_draft_count !== undefined ? { draftCount: row.batch_draft_count, appliedVersion: row.batch_applied_version ?? null } : {}),
-    ...(['technical-plan.export-word', 'technical-plan.extract-template', 'duplicate-check.analyze', 'rejection-check.analyze', 'blind-check.inspect', 'blind-check.fix', 'blind-check.fix-report', 'blind-check.fix-ai', 'bid-evaluation.analyze', 'proposal-review.apply-suggestions'].includes(row.kind) ? { wordRevision: row.edit_revision || 0, artifactState: !row.artifact_id ? 'none' : !row.artifact_deleted_at ? 'stored' : row.artifact_storage_deleted_at ? 'deleted' : 'deletion_pending' } : {}) };
+    ...(['technical-plan.export-word', 'technical-plan.export-envelopes', 'technical-plan.extract-template', 'duplicate-check.analyze', 'rejection-check.analyze', 'blind-check.inspect', 'blind-check.fix', 'blind-check.fix-report', 'blind-check.fix-ai', 'bid-evaluation.analyze', 'proposal-review.apply-suggestions'].includes(row.kind) ? { wordRevision: row.edit_revision || 0, artifactState: !row.artifact_id ? 'none' : !row.artifact_deleted_at ? 'stored' : row.artifact_storage_deleted_at ? 'deleted' : 'deletion_pending' } : {}) };
 }
 async function expire(env, ownerId) {
   await env.DB.prepare("UPDATE jobs SET state = 'interrupted', updated_at = ? WHERE owner_id = ? AND state = 'running' AND lease_expires_at <= ?")
@@ -373,8 +375,31 @@ export async function handleUserJobs(request, env, userId) {
       sourcesGuard = { sql: `${guard.sql} AND ${knowledgeGuard.sql} AND EXISTS (SELECT 1 FROM project_technical_plans WHERE project_id = ? AND version = ?) AND COALESCE((SELECT revision FROM project_global_facts WHERE project_id = ?), 0) = ?`, args: [...guard.args, ...knowledgeGuard.args, projectId, planVersion, projectId, factsRevision] };
       if (batch) sourcesGuard = {sql: `${sourcesGuard.sql} AND NOT EXISTS (SELECT 1 FROM jobs active WHERE active.owner_id=? AND active.project_id=? AND active.kind='technical-plan.generate-batch' AND active.state IN ('queued','running') AND json_extract(active.payload_json,'$.planVersion')=?)`,args:[...sourcesGuard.args,userId,projectId,planVersion]};
     }
-    if (input.kind === 'technical-plan.export-word') {
+    if (['technical-plan.export-word','technical-plan.export-envelopes'].includes(input.kind)) {
       const {planVersion,language,bidDocument,pageLimit,format,economicAnnex,fileIds} = input.payload;
+      const envelopes = input.kind === 'technical-plan.export-envelopes';
+      if (envelopes) {
+        const {includeUnclassified} = input.payload;
+        if ((await readProjectTenderCountry(env,userId,projectId))?.country !== 'ES') return Response.json({error:'spanish_project_required'},{status:400});
+        if (bidDocument !== undefined || input.payload.templateJobId !== undefined || input.payload.exportFormat !== undefined ||
+          (input.payload.draftBatchId !== undefined && typeof input.payload.draftBatchId !== 'string') ||
+          (includeUnclassified !== undefined && typeof includeUnclassified !== 'boolean') ||
+          (pageLimit != null && (!Number.isSafeInteger(pageLimit) || pageLimit<1 || pageLimit>500)) || (format !== undefined && !validTechnicalFormat(format))) return Response.json({error:'invalid_job'},{status:400});
+        const economic = await env.DB.prepare('SELECT version FROM economic_offer_drafts WHERE project_id=?').bind(projectId).first();
+        let currentRules;
+        if (pageLimit === undefined || format === undefined) {
+          const analysis = await env.DB.prepare("SELECT content,source_snapshot_json FROM project_technical_analyses WHERE project_id=? AND category='response-requirements'").bind(projectId).first();
+          if (analysis && sameRequirementSources(JSON.parse(analysis.source_snapshot_json),await captureRequirementSources(env,userId,projectId,false))) {
+            currentRules = readBidDocumentRules(analysis.content,{requireEconomicAnnex:false});
+          }
+        }
+        const limit = pageLimit === undefined ? currentRules?.pageLimit : pageLimit;
+        const technicalFormat = format ?? currentRules?.format;
+        const sourceWord = !includeUnclassified && Number.isSafeInteger(planVersion)
+          ? await readEnvelopeWord(env,userId,projectId,planVersion,input.payload.draftBatchId) : null;
+        canonicalPayload = {planVersion,language,economicOfferVersion:economic?.version || 0,...(limit ? {pageLimit:limit} : {}),...(technicalFormat ? {format:technicalFormat} : {}),...(includeUnclassified ? {includeUnclassified:true} : {}),
+          ...(sourceWord ? {sourceWordId:sourceWord.id,sourceWordRevision:sourceWord.revision,fileIds:[`word-draft:${sourceWord.id}`]} : {})};
+      }
       if (bidDocument!==undefined && !['technical','economic'].includes(bidDocument)) return Response.json({error:'invalid_job'},{status:400});
       if (bidDocument==='technical') {
         if (pageLimit!==undefined && (!Number.isSafeInteger(pageLimit) || pageLimit<1 || pageLimit>500) || format!==undefined && !validTechnicalFormat(format)) return Response.json({error:'invalid_job'},{status:400});
@@ -393,7 +418,7 @@ export async function handleUserJobs(request, env, userId) {
       const plan = await env.DB.prepare('SELECT version FROM project_technical_plans WHERE project_id = ?').bind(projectId).first();
       if (!plan || plan.version !== planVersion) return Response.json({ error: 'version_conflict' }, { status: 409 });
       const node = await env.DB.prepare('SELECT node_id FROM project_technical_plan_nodes WHERE project_id = ? LIMIT 1').bind(projectId).first();
-      if (!node) return Response.json({ error: 'invalid_job' }, { status: 400 });
+      if (!node && !envelopes) return Response.json({ error: 'invalid_job' }, { status: 400 });
       if (input.payload.templateJobId !== undefined) {
         if (typeof input.payload.templateJobId !== 'string' || !input.payload.templateJobId) return Response.json({ error: 'invalid_job' }, { status: 400 });
         const selected = await env.DB.prepare('SELECT * FROM project_selected_templates WHERE project_id = ? AND job_id = ?').bind(projectId, input.payload.templateJobId).first();
@@ -403,7 +428,7 @@ export async function handleUserJobs(request, env, userId) {
         if (!await env.DB.prepare(`SELECT 1 AS ok WHERE ${guard.sql}`).bind(...guard.args).first()) return Response.json({ error: 'template_conflict' }, { status: 409 });
         canonicalPayload = { planVersion, language, ...(canonicalPayload.exportFormat ? { exportFormat: canonicalPayload.exportFormat } : {}), templateJobId: selected.job_id, templateRevision: selected.revision, templateValuesRevision: valuesRevision, templateSourceSnapshot: snapshot, templateFingerprint: selected.chapter_fingerprint };
         sourcesGuard = { sql: `${guard.sql} AND EXISTS (SELECT 1 FROM project_technical_plans WHERE project_id = ? AND version = ?)`, args: [...guard.args, projectId, planVersion] };
-      } else if (bidDocument) {
+      } else if (bidDocument || envelopes) {
         sourcesGuard = {sql:'EXISTS (SELECT 1 FROM project_technical_plans WHERE project_id = ? AND version = ?)',args:[projectId,planVersion]};
       } else {
         if (await env.DB.prepare('SELECT 1 AS found FROM project_selected_templates WHERE project_id = ?').bind(projectId).first()) return Response.json({ error: 'template_selection_required' }, { status: 409 });
@@ -443,11 +468,14 @@ export async function handleUserJobs(request, env, userId) {
     return Response.json({ job: view(existing) });
   }
   if (request.method === 'GET' && !jobId) {
-    const result = await env.DB.prepare('SELECT j.*, p.version AS current_plan_version, a.edit_revision, a.id AS artifact_id, a.deleted_at AS artifact_deleted_at, a.storage_deleted_at AS artifact_storage_deleted_at, (SELECT COUNT(*) FROM technical_batch_drafts d WHERE d.job_id=j.id AND d.owner_id=j.owner_id) AS batch_draft_count, (SELECT applied_version FROM technical_batch_applications b WHERE b.job_id=j.id AND b.owner_id=j.owner_id) AS batch_applied_version FROM jobs j LEFT JOIN job_artifacts a ON a.job_id = j.id LEFT JOIN project_technical_plans p ON p.project_id=j.project_id WHERE j.owner_id = ? AND j.project_id = ? ORDER BY j.created_at DESC, j.id').bind(userId, projectId).all();
+    const result = await env.DB.prepare(`SELECT j.*, p.version AS current_plan_version, a.edit_revision, a.id AS artifact_id, a.deleted_at AS artifact_deleted_at, a.storage_deleted_at AS artifact_storage_deleted_at, (SELECT COUNT(*) FROM technical_batch_drafts d WHERE d.job_id=j.id AND d.owner_id=j.owner_id) AS batch_draft_count, (SELECT applied_version FROM technical_batch_applications b WHERE b.job_id=j.id AND b.owner_id=j.owner_id) AS batch_applied_version,
+      CASE WHEN j.kind='technical-plan.export-envelopes' THEN (${envelopeSourcesSql('j')}) END AS envelope_current
+      FROM jobs j LEFT JOIN job_artifacts a ON a.job_id = j.id LEFT JOIN project_technical_plans p ON p.project_id=j.project_id WHERE j.owner_id = ? AND j.project_id = ? ORDER BY j.created_at DESC, j.id`).bind(userId, projectId).all();
     const drafts = new Map(result.results.filter(row=>row.kind==='technical-plan.generate-batch').map(row=>[row.id,view(row)]));
     const legacyPreviews = new Map();
     const jobs = await Promise.all(result.results.map(async row => {
       const job = view(row);
+      if (job.kind==='technical-plan.export-envelopes') return {...job,sourcesStale:!row.envelope_current};
       if (['technical-plan.generate-section','technical-plan.generate-batch'].includes(job.kind) && job.payload.knowledgeSnapshot?.ids?.length) {
         return {...job,sourcesStale:!await knowledgeSnapshotCurrent(env,userId,job.payload.knowledgeSnapshot)};
       }
@@ -552,11 +580,11 @@ export async function handleAgentJobs(request, env, runner) {
       const committed = await env.DB.prepare('SELECT part_count,skipped FROM secop_zip_commits WHERE job_id=? AND owner_id=?').bind(match[1],runner.ownerId).first();
       if (!committed || input.result?.imported !== committed.part_count || input.result?.skipped !== committed.skipped) return Response.json({error:'invalid_result'},{status:400});
     }
-    if (['technical-plan.export-word', 'technical-plan.extract-template', 'duplicate-check.analyze', 'rejection-check.analyze', 'blind-check.inspect', 'blind-check.fix', 'blind-check.fix-report', 'blind-check.fix-ai', 'bid-evaluation.analyze', 'proposal-review.apply-suggestions'].includes(job?.kind)) {
+    if (['technical-plan.export-word', 'technical-plan.export-envelopes', 'technical-plan.extract-template', 'duplicate-check.analyze', 'rejection-check.analyze', 'blind-check.inspect', 'blind-check.fix', 'blind-check.fix-report', 'blind-check.fix-ai', 'bid-evaluation.analyze', 'proposal-review.apply-suggestions'].includes(job?.kind)) {
       const artifact = await env.DB.prepare('SELECT id FROM job_artifacts WHERE job_id = ?').bind(match[1]).first();
       const payload=JSON.parse(job.payload_json);
       if (payload.bidDocument && input.result?.bidDocument!==payload.bidDocument) return Response.json({error:'invalid_result'},{status:400});
-      if (payload.bidDocument==='technical' && payload.pageLimit && (!Number.isSafeInteger(input.result?.pageCount) || input.result.pageCount<1 || input.result.pageCount>payload.pageLimit)) return Response.json({error:'invalid_result'},{status:400});
+      if ((payload.bidDocument==='technical' || job.kind==='technical-plan.export-envelopes') && payload.pageLimit && (!Number.isSafeInteger(input.result?.pageCount) || input.result.pageCount<1 || input.result.pageCount>payload.pageLimit)) return Response.json({error:'invalid_result'},{status:400});
       if (!artifact || input.result?.artifactId !== artifact.id) return Response.json({ error: 'invalid_artifact' }, { status: 400 });
       if(['blind-check.fix-report','blind-check.fix-ai'].includes(job?.kind) && JSON.parse(job.payload_json).reportVersion===1){const report=await env.DB.prepare('SELECT id FROM job_repair_reports WHERE job_id=? AND deleted_at IS NULL').bind(match[1]).first();if(!report||input.result?.reportId!==report.id)return Response.json({error:'invalid_artifact'},{status:400});}
 
@@ -565,7 +593,7 @@ export async function handleAgentJobs(request, env, runner) {
   const result = JSON.stringify(input.result);
   if (result.length > 1_000_000) return Response.json({ error: 'result_too_large' }, { status: 413 });
   const assetFingerprintForJob = planAssetFingerprintSql.replace('project_id = ?', 'project_id = jobs.project_id');
-  const updated = await env.DB.prepare(`UPDATE jobs SET state = ?, result_json = ?, updated_at = ? WHERE id = ? AND owner_id = ? AND runner_id = ? AND lease_hash = ? AND state = 'running' AND lease_expires_at > ? AND (? != 'succeeded' OR kind != 'technical-plan.export-word' OR json_type(payload_json, '$.assetFingerprint') IS NULL OR (EXISTS (SELECT 1 FROM project_technical_plans WHERE project_id = jobs.project_id AND version = json_extract(jobs.payload_json, '$.planVersion')) AND (${assetFingerprintForJob}) = json_extract(jobs.payload_json, '$.assetFingerprint'))) RETURNING id`)
+  const updated = await env.DB.prepare(`UPDATE jobs SET state = ?, result_json = ?, updated_at = ? WHERE id = ? AND owner_id = ? AND runner_id = ? AND lease_hash = ? AND state = 'running' AND lease_expires_at > ? AND (? != 'succeeded' OR ((kind!='technical-plan.export-envelopes' OR (${envelopeSourcesSql('jobs')})) AND (kind!='technical-plan.export-word' OR json_type(payload_json, '$.assetFingerprint') IS NULL OR (EXISTS (SELECT 1 FROM project_technical_plans WHERE project_id = jobs.project_id AND version = json_extract(jobs.payload_json, '$.planVersion')) AND (${assetFingerprintForJob}) = json_extract(jobs.payload_json, '$.assetFingerprint'))))) RETURNING id`)
     .bind(input.status, result, new Date(now).toISOString(), match[1], runner.ownerId, runner.id, hash, now, input.status).first();
   if (updated) return Response.json({ ok: true });
   const existing = await env.DB.prepare('SELECT id FROM jobs WHERE id = ? AND owner_id = ? AND runner_id = ? AND lease_hash = ? AND state = ? AND result_json = ?')

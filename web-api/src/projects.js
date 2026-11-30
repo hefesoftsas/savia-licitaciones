@@ -3,6 +3,18 @@ import {uploadProjectFile} from './project-web-upload.js';
 import {projectWebMultipart} from './project-web-multipart.js';
 import {cleanupDesktopUploads, uploadLeaseMs} from './desktop-file-cleanup.js';
 
+export function readProjectTenderCountry(env, ownerId, projectId) {
+  return env.DB.prepare(`SELECT CASE
+    WHEN s.source='placsp' THEN 'ES'
+    WHEN s.source IN ('secop-i','secop-ii','contratos') THEN 'CO'
+    WHEN s.source='ted' AND NULLIF(TRIM(json_extract(s.process_json,'$.buyerCountry')),'') IS NOT NULL
+      THEN CASE WHEN UPPER(TRIM(json_extract(s.process_json,'$.buyerCountry'))) IN ('ES','ESP') THEN 'ES' ELSE json_extract(s.process_json,'$.buyerCountry') END
+    WHEN UPPER(TRIM(json_extract(s.process_json,'$.country'))) IN ('ES','ESP') THEN 'ES'
+    ELSE COALESCE(NULLIF(TRIM(json_extract(s.process_json,'$.country')),''),p.country)
+  END AS country FROM projects p LEFT JOIN project_secop s ON s.project_id=p.id AND s.owner_id=p.owner_id
+  WHERE p.id=? AND p.owner_id=?`).bind(projectId,ownerId).first();
+}
+
 export async function handleProjects(request, env, userId, tenantCountry) {
   const url = new URL(request.url);
   const fixedCountry = tenantCountry === 'ES' || tenantCountry === 'CO' ? tenantCountry : null;
