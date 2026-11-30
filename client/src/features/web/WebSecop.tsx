@@ -17,6 +17,7 @@ import { Input } from '@/shared/ui/primitives/input';
 import { SelectField } from '@/shared/ui/SelectField';
 import { useToast } from '@/shared/ui/ToastProvider';
 import { request } from './api.mjs';
+import { marketForOpportunityDataset, opportunityDatasets, type OpportunityMarket } from '@/shared/utils/opportunity-market.mjs';
 
 type Locale = 'es' | 'en';
 type ZipJob = { id: string; state: string; result: { message?: string; imported?: number; skipped?: number } | null };
@@ -29,7 +30,26 @@ const opportunitySearchPolicies: Partial<Record<SecopDataset, { defaultOpenOnly:
 };
 const SEARCH_PAGE_SIZE = 10;
 type Search = { dataset: SecopDataset; keyword: string; cpvCode: string; entity: string; reference: string; contractType: string; euFunded: string; department: string[]; modality: string[]; status: string[]; publicationYear: string; fromDate: string; minValue: string; maxValue: string };
-const blank = (market: ProcurementMarket = 'ALL'): Search => ({ dataset: market === 'ES' ? 'placsp' : 'secop-ii', keyword: '', cpvCode: '', entity: '', reference: '', contractType: '', euFunded: '', department: [], modality: [], status: [], publicationYear: '', fromDate: '', minValue: '', maxValue: '' });
+const searchValues = ['dataset','keyword','cpvCode','entity','reference','contractType','euFunded','fromDate','publicationYear','minValue','maxValue','sortBy','sortDirection','openOnly'] as const;
+const searchCategories = ['department','modality','status'] as const;
+const searchKeys = ['search', ...searchValues, ...searchCategories, 'filters'];
+const blank = (market: OpportunityMarket): Search => ({ dataset: opportunityDatasets[market][0], keyword: '', cpvCode: '', entity: '', reference: '', contractType: '', euFunded: '', department: [], modality: [], status: [], publicationYear: '', fromDate: '', minValue: '', maxValue: '' });
+
+function marketFromSearchLocation(): OpportunityMarket {
+  const params = new URLSearchParams(window.location.search);
+  const country = params.get('searchMarket');
+  return country === 'CO' || country === 'ES' ? country : marketForOpportunityDataset(params.get('dataset')) ?? 'CO';
+}
+
+function clearSearchLocation(market?: OpportunityMarket, replace = false) {
+  const url = new URL(window.location.href);
+  for (const key of searchKeys) url.searchParams.delete(key);
+  if (market) url.searchParams.set('searchMarket',market);
+  if (url.href === window.location.href) return;
+  if (replace) window.history.replaceState(null,'',url);
+  else window.history.pushState(null,'',url);
+  window.dispatchEvent(new Event('savia:route-detail'));
+}
 function officialLink(process: SecopProcess) {
   try {
     const url = new URL(process.url || '');
@@ -129,7 +149,32 @@ function formatCell(item: SecopProcess, key: SecopColumn, language: Locale) {
   }
   return String(value);
 }
-export default function WebSecop({ language, market = 'ALL', savedProjects, onCreated, onOpenProject }: { language: Locale; market?: ProcurementMarket; savedProjects?: Record<string, string>; onCreated: (id: string) => void; onOpenProject?: (id: string) => void }) {
+type SecopProps = { language: Locale; market?: ProcurementMarket; savedProjects?: Record<string, string>; onCreated: (id: string) => void; onOpenProject?: (id: string) => void };
+
+export default function WebSecop({market = 'ALL', ...props}: SecopProps) {
+  const [selection,setSelection] = useState(marketFromSearchLocation);
+  const marketFixed = market !== 'ALL';
+  const country = marketFixed ? market : selection;
+  const en = props.language === 'en';
+  useEffect(() => {
+    if (marketFixed) return;
+    const restoreMarket = () => setSelection(marketFromSearchLocation());
+    window.addEventListener('popstate',restoreMarket);
+    return () => window.removeEventListener('popstate',restoreMarket);
+  },[marketFixed]);
+  return <>
+    {!marketFixed && <div className="web-inline" role="group" aria-label={en ? 'Search country' : 'País de búsqueda'}>
+      {(['CO','ES'] as const).map(value => <Button key={value} type="button" size="sm" variant={country===value?'secondary':'outline'} aria-pressed={country===value} onClick={() => {
+        if (value===country) return;
+        clearSearchLocation(value);
+        setSelection(value);
+      }}>{value==='CO' ? 'Colombia' : en ? 'Spain' : 'España'}</Button>)}
+    </div>}
+    <MarketSecop key={country + String(marketFixed)} {...props} market={country} marketFixed={marketFixed}/>
+  </>;
+}
+
+function MarketSecop({ language, market, marketFixed, savedProjects, onCreated, onOpenProject }: Omit<SecopProps, 'market'> & {market:OpportunityMarket; marketFixed:boolean}) {
   const en = language === 'en', { showToast } = useToast();
   const [form,setForm] = useState<Search>(() => blank(market));
   const [results,setResults] = useState<SecopProcess[] | null>(null);
@@ -146,65 +191,27 @@ export default function WebSecop({ language, market = 'ALL', savedProjects, onCr
   const hasExperience = rupFacts.some(fact=>/^(?:UNSPSC experiencia #\d+|CPV(?:\s+#?\d+)?|Código CPV(?:\s+#?\d+)?)(?:\s|$)/i.test(fact.label));
   const displayed = opportunityRows(results || [],rupFacts,prioritize);
   const requestId = useRef(0), appendInFlight = useRef(false);
-  const marketRef = useRef(market), prevMarketRef = useRef(market), formDatasetRef = useRef(form.dataset);
-  marketRef.current = market;
-  formDatasetRef.current = form.dataset;
+  const searchController = useRef<AbortController | null>(null);
   const scrollRoot = useRef<HTMLDivElement>(null), sentinel = useRef<HTMLDivElement>(null), dragged = useRef<SecopColumn | null>(null);
   useEffect(() => {
     let live = true;
     request<Pick<Search, 'dataset' | 'department' | 'modality' | 'status'>>('/api/secop/preferences')
       .then(data => {
         if (!live || new URLSearchParams(window.location.search).has('search')) return;
-        const activeMarket = marketRef.current;
-        const dataset: SecopDataset =
-          activeMarket === 'ES'
-            ? (data.dataset === 'ted' ? 'ted' : 'placsp')
-            : activeMarket === 'CO' && (data.dataset === 'placsp' || data.dataset === 'ted')
-              ? 'secop-ii'
-              : data.dataset;
-        setForm(current => ({
-          ...current,
-          ...data,
-          dataset,
-          ...(dataset !== data.dataset ? { department: dataset === 'ted' ? ['España (ESP)'] : [], modality: [], status: [], cpvCode: '', entity: '', reference: '', contractType: '', euFunded: '' } : {}),
-        }));
+        if (marketForOpportunityDataset(data.dataset) !== market) return;
+        setForm(current => ({...current,...data,...(data.dataset==='ted' ? {department:[]} : {})}));
       })
       .catch(() => showToast(en ? 'Could not load saved filters.' : 'No se pudieron cargar los filtros guardados.', 'error'));
-    return () => { live = false; requestId.current++; };
+    return () => { live = false; requestId.current++; searchController.current?.abort(); };
   }, []);
-  useEffect(() => {
-    if (prevMarketRef.current === market) return;
-    prevMarketRef.current = market;
-    if (
-      (market === 'ES' && formDatasetRef.current !== 'placsp' && formDatasetRef.current !== 'ted') ||
-      (market === 'CO' && (formDatasetRef.current === 'placsp' || formDatasetRef.current === 'ted'))
-    ) {
-      const nextDataset: SecopDataset = market === 'ES' ? 'placsp' : 'secop-ii';
-      requestId.current++;
-      appendInFlight.current = false;
-      setPageError(null);
-      setSearchError(null);
-      setLoading(false);
-      setResults(null);
-      setActive(null);
-      setTruncated(false);
-      setForm(current => ({ ...current, dataset: nextDataset, department: [], modality: [], status: [], cpvCode: '', entity: '', reference: '', contractType: '', euFunded: '' }));
-    }
-  }, [market]);
   useEffect(()=>{let live=true;void loadOpportunityRup(request).then(facts=>{if(live)setRupFacts(facts);}).catch(()=>{if(live)setRupFailed(true);});return()=>{live=false;};},[]);
   const tedDataset = form.dataset === 'ted';
-  const spainDataset = isSpainMarket(form.dataset, undefined, market);
-  const showSpainEuFilters = form.dataset === 'placsp' || tedDataset;
-  const columnLabel = (key: SecopColumn) => key === 'department'
-    ? tedDataset
-      ? (en ? 'Country (EU)' : 'País (UE)')
-      : spainDataset
-        ? (en ? 'Territory' : 'Territorio')
-        : labels[language][key]
+  const showSpainEuFilters = market === 'ES';
+  const columnLabel = (key: SecopColumn) => key === 'department' && market === 'ES'
+    ? (en ? 'Territory' : 'Territorio')
     : labels[language][key];
-  const datasetOptions = market === 'ES'
-    ? [{ value: 'placsp', label: 'PLACSP (España)' }, { value: 'ted', label: 'TED Europa' }, { value: 'secop-ii', label: 'SECOP II' }, { value: 'contratos', label: en ? 'Contracts (SECOP II)' : 'Contratos (SECOP II)' }, { value: 'secop-i', label: 'SECOP I' }]
-    : [{ value: 'secop-ii', label: 'SECOP II' }, { value: 'placsp', label: 'PLACSP (España)' }, { value: 'ted', label: 'TED Europa' }, { value: 'contratos', label: en ? 'Contracts' : 'Contratos' }, { value: 'secop-i', label: 'SECOP I' }];
+  const datasetOptions = opportunityDatasets[market].map(value=>({value,label:value==='ted' || value==='placsp'
+    ? `${value.toUpperCase()} (${en?'Spain':'España'})` : sourceDisplayName(value,language)}));
   const tedContractTypeOptions = [
     { value: '', label: en ? 'All' : 'Todos' },
     { value: '1', label: en ? 'Supplies' : 'Suministros' },
@@ -229,18 +236,104 @@ export default function WebSecop({ language, market = 'ALL', savedProjects, onCr
   ];
   const persist = (value:Search) => request('/api/secop/preferences',{method:'PUT',json:{dataset:value.dataset,department:value.department,modality:value.modality,status:value.status}}).catch(()=>showToast(en?'Could not save filters.':'No se pudieron guardar los filtros.','error'));
   const secopTimeoutMessage = en?'SECOP took too long to respond. Retry the search.':'SECOP tardó demasiado en responder. Vuelve a intentar la búsqueda.';
-  const execute = async (search:SecopSearchParams, append=false, fresh=false) => { if(append&&appendInFlight.current)return; const id=++requestId.current; appendInFlight.current=append; setPageError(null); if(!append)setSearchError(null); setLoading(true); const limit=search.limit ?? SEARCH_PAGE_SIZE; const activeSearch={...search,limit}; const policy=opportunitySearchPolicies[activeSearch.dataset ?? form.dataset]; try { const result=await request<{data:{items:SecopProcess[];truncated:boolean}}>('/api/secop/search',{method:'POST',signal:AbortSignal.timeout(['placsp','ted'].includes(activeSearch.dataset || form.dataset) ? 45_000 : 35_000),json:{...activeSearch,openOnly:policy ? (activeSearch.openOnly ?? policy.defaultOpenOnly) : undefined,language,fresh}}); if(id!==requestId.current)return; setResults(previous=>append?Array.from(new Map([...(previous||[]),...result.data.items].map(item=>[`${item.source}:${item.id}`,item])).values()):result.data.items);setTruncated(result.data.truncated && result.data.items.length>0);setActive(activeSearch);setShowFilters(false); } catch (error) {if(id===requestId.current){const failure=error as { name?:string; details?:{error?:string} } | null;const type=failure?.details?.error==='secop_source_timeout'||(!['placsp','ted'].includes(activeSearch.dataset||form.dataset)&&failure?.name==='TimeoutError')?'timeout':'failed';if(append)setPageError(type);else {setSearchError(type);setShowFilters(true);}}} finally {if(id===requestId.current){appendInFlight.current=false;setLoading(false);}} };
+  const execute = async (search:SecopSearchParams, append=false, fresh=false) => {
+    const dataset=search.dataset ?? form.dataset;
+    if (marketForOpportunityDataset(dataset)!==market || (append && appendInFlight.current)) return;
+    const id=++requestId.current;
+    searchController.current?.abort();
+    const controller=new AbortController();
+    searchController.current=controller;
+    appendInFlight.current=append;
+    setPageError(null);
+    if(!append)setSearchError(null);
+    setLoading(true);
+    const activeSearch={...search,dataset,limit:search.limit ?? SEARCH_PAGE_SIZE};
+    const policy=opportunitySearchPolicies[dataset];
+    try {
+      const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(market==='ES' ? 45_000 : 35_000)]);
+      const result=await request<{data:{items:SecopProcess[];truncated:boolean}}>('/api/secop/search',{
+        method:'POST',signal,json:{...activeSearch,openOnly:policy ? (activeSearch.openOnly ?? policy.defaultOpenOnly) : undefined,language,fresh,market},
+      });
+      if(id!==requestId.current)return;
+      setResults(previous=>append?Array.from(new Map([...(previous||[]),...result.data.items].map(item=>[`${item.source}:${item.id}`,item])).values()):result.data.items);
+      setTruncated(result.data.truncated && result.data.items.length>0);
+      setActive(activeSearch);
+      setShowFilters(false);
+    } catch (error) {
+      if(id!==requestId.current)return;
+      const failure=error as {name?:string;details?:{error?:string}} | null;
+      const type=failure?.details?.error==='secop_source_timeout'||(market==='CO'&&failure?.name==='TimeoutError')?'timeout':'failed';
+      if(append)setPageError(type);
+      else {setSearchError(type);setShowFilters(true);}
+    } finally {
+      if(id===requestId.current){appendInFlight.current=false;setLoading(false);}
+    }
+  };
   useEffect(()=>{if(!truncated || loading || pageError || !active || !sentinel.current || !scrollRoot.current)return;const observer=new IntersectionObserver(entries=>{if(entries.some(entry=>entry.isIntersecting))void execute({...active,offset:(active.offset||0)+(active.limit||SEARCH_PAGE_SIZE)},true);},{root:scrollRoot.current,rootMargin:'160px'});observer.observe(sentinel.current);return()=>observer.disconnect();},[truncated,loading,pageError,active,results]);
-  const saveSearchLink=(search:SecopSearchParams)=>{const url=new URL(window.location.href),params=url.searchParams;for(const key of ['dataset','keyword','cpvCode','entity','reference','contractType','euFunded','department','modality','status','fromDate','publicationYear','minValue','maxValue','sortBy','sortDirection','openOnly','filters'])params.delete(key);params.set('search','1');for(const key of ['dataset','keyword','cpvCode','entity','reference','contractType','euFunded','fromDate','publicationYear','minValue','maxValue','sortBy','sortDirection','openOnly'] as const){const value=search[key];if(value!==undefined&&value!==null&&String(value)!=='')params.set(key,String(value));}for(const key of ['department','modality','status'] as const){const value=search[key];if(Array.isArray(value))value.forEach(item=>params.append(key,item));}if(search.columnFilters&&Object.keys(search.columnFilters).length)params.set('filters',JSON.stringify(search.columnFilters));window.history.pushState(null,'',url);window.dispatchEvent(new Event('savia:route-detail'));};
-  useEffect(()=>{const restore=()=>{const p=new URLSearchParams(window.location.search);if(p.get('view')!=='secop'||p.get('opportunity')==='suggestions'||!p.has('search'))return;const dataset=(['secop-ii','secop-i','contratos','placsp','ted'].includes(p.get('dataset')||'')?p.get('dataset'):(market==='ES'?'placsp':'secop-ii')) as SecopDataset;const safe=(key:string)=>(p.get(key)||'').slice(0,300);const next:Search={dataset,keyword:safe('keyword'),cpvCode:safe('cpvCode'),entity:safe('entity'),reference:safe('reference'),contractType:safe('contractType'),euFunded:safe('euFunded'),department:p.getAll('department').slice(0,50),modality:p.getAll('modality').slice(0,50),status:p.getAll('status').slice(0,50),publicationYear:dataset==='ted'?safe('publicationYear'):'',fromDate:safe('fromDate'),minValue:safe('minValue'),maxValue:safe('maxValue')};let columnFilters={};try{const parsed=JSON.parse(p.get('filters')||'{}');if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))columnFilters=Object.fromEntries(Object.entries(parsed).filter(([key,value])=>columns.includes(key as SecopColumn)&&typeof value==='string').slice(0,columns.length));}catch{/* Ignore malformed link filters. */}const sortBy=columns.includes(p.get('sortBy') as SecopColumn)?p.get('sortBy') as SecopColumn:'publicationDate';const sortDirection=p.get('sortDirection')==='asc'?'asc':'desc';const order:SecopSearchParams={sortBy,sortDirection,columnFilters,openOnly:p.get('openOnly')==='false'?false:undefined};setForm(next);setQuery(order);setDraft(columnFilters);void execute({...next,...order,cpvCode:next.cpvCode||undefined,entity:next.entity||undefined,reference:next.reference||undefined,contractType:next.contractType||undefined,euFunded:next.euFunded||undefined,minValue:next.minValue?Number(next.minValue):undefined,maxValue:next.maxValue?Number(next.maxValue):undefined,limit:SEARCH_PAGE_SIZE,offset:0});};restore();window.addEventListener('popstate',restore);return()=>window.removeEventListener('popstate',restore);},[]);
+  const saveSearchLink=(search:SecopSearchParams)=>{
+    const url=new URL(window.location.href), params=url.searchParams;
+    for(const key of searchKeys) params.delete(key);
+    params.set('search','1');
+    params.set('searchMarket',market);
+    for(const key of searchValues) {
+      const value=search[key];
+      if(value!==undefined&&value!==null&&String(value)!=='')params.set(key,String(value));
+    }
+    for (const key of searchCategories) {
+      const value=search[key];
+      if(Array.isArray(value))value.forEach(item=>params.append(key,item));
+    }
+    if(search.columnFilters&&Object.keys(search.columnFilters).length)params.set('filters',JSON.stringify(search.columnFilters));
+    window.history.pushState(null,'',url);
+    window.dispatchEvent(new Event('savia:route-detail'));
+  };
+  useEffect(()=>{
+    const restore=()=>{
+      const p=new URLSearchParams(window.location.search);
+      if(p.get('view')!=='secop'||p.get('opportunity')==='suggestions'||!p.has('search'))return;
+      const dataset=p.get('dataset');
+      const defaultForm=blank(market);
+      if (dataset && marketForOpportunityDataset(dataset)!==market) {
+        if (marketFixed) clearSearchLocation(undefined,true);
+        return;
+      }
+      const source=dataset as SecopDataset | null ?? defaultForm.dataset;
+      const safe=(key:string)=>(p.get(key)||'').slice(0,300);
+      const next:Search={
+        ...defaultForm,dataset:source,keyword:safe('keyword'),cpvCode:safe('cpvCode'),entity:safe('entity'),reference:safe('reference'),
+        contractType:safe('contractType'),euFunded:safe('euFunded'),department:source==='ted'?[]:p.getAll('department').slice(0,50),
+        modality:p.getAll('modality').slice(0,50),status:p.getAll('status').slice(0,50),publicationYear:source==='ted'?safe('publicationYear'):'',
+        fromDate:safe('fromDate'),minValue:safe('minValue'),maxValue:safe('maxValue'),
+      };
+      let columnFilters={};
+      try {
+        const parsed=JSON.parse(p.get('filters')||'{}');
+        if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))columnFilters=Object.fromEntries(Object.entries(parsed).filter(([key,value])=>columns.includes(key as SecopColumn)&&typeof value==='string').slice(0,columns.length));
+      } catch {/* Ignore malformed link filters. */}
+      const sortBy=columns.includes(p.get('sortBy') as SecopColumn)?p.get('sortBy') as SecopColumn:'publicationDate';
+      const sortDirection=p.get('sortDirection')==='asc'?'asc':'desc';
+      const order:SecopSearchParams={sortBy,sortDirection,columnFilters,openOnly:p.get('openOnly')==='false'?false:undefined};
+      setForm(next);setQuery(order);setDraft(columnFilters);
+      void execute({...next,...order,cpvCode:next.cpvCode||undefined,entity:next.entity||undefined,reference:next.reference||undefined,contractType:next.contractType||undefined,euFunded:next.euFunded||undefined,minValue:next.minValue?Number(next.minValue):undefined,maxValue:next.maxValue?Number(next.maxValue):undefined,limit:SEARCH_PAGE_SIZE,offset:0});
+    };
+    restore();
+    window.addEventListener('popstate',restore);
+    return()=>window.removeEventListener('popstate',restore);
+  },[]);
   const runSearch=(nextForm=form)=>{ const search:SecopSearchParams={dataset:nextForm.dataset,keyword:nextForm.keyword,...(nextForm.cpvCode.trim()?{cpvCode:nextForm.cpvCode.trim()}:{}),...(nextForm.entity.trim()?{entity:nextForm.entity.trim()}:{}),...(nextForm.reference.trim()?{reference:nextForm.reference.trim()}:{}),...(nextForm.contractType?{contractType:nextForm.contractType}:{}),...(nextForm.euFunded?{euFunded:nextForm.euFunded}:{}),department:nextForm.department,modality:nextForm.modality,status:nextForm.status,fromDate:nextForm.fromDate,...(nextForm.dataset==='ted'&&nextForm.publicationYear?{publicationYear:nextForm.publicationYear}:{}),...(nextForm.minValue?{minValue:Number(nextForm.minValue)}:{}),...(nextForm.maxValue?{maxValue:Number(nextForm.maxValue)}:{}),...query,limit:SEARCH_PAGE_SIZE,offset:0};void persist(nextForm);saveSearchLink(search);void execute(search); };
   const submit=(event:FormEvent)=>{event.preventDefault(); runSearch();};
   const changeQuery=(patch:Partial<SecopSearchParams>)=>{const next={...query,...patch};setQuery(next);if(active){const updated={...active,...next,limit:SEARCH_PAGE_SIZE,offset:0};saveSearchLink(updated);void execute(updated);}};
-  const reset=()=>{const url=new URL(window.location.href);for(const key of ['search','dataset','keyword','cpvCode','entity','reference','contractType','euFunded','department','modality','status','fromDate','publicationYear','minValue','maxValue','sortBy','sortDirection','openOnly','filters'])url.searchParams.delete(key);window.history.pushState(null,'',url);window.dispatchEvent(new Event('savia:route-detail'));const next=blank(market);requestId.current++;appendInFlight.current=false;setPageError(null);setSearchError(null);setLoading(false);setForm(next);setResults(null);setActive(null);setQuery({sortBy:'publicationDate',sortDirection:'desc'});setDraft({});setShowFilters(true);void persist(next);};
+  const reset=()=>{
+    clearSearchLocation();
+    const next=blank(market);
+    requestId.current++;searchController.current?.abort();appendInFlight.current=false;
+    setPageError(null);setSearchError(null);setLoading(false);setForm(next);setResults(null);setActive(null);
+    setQuery({sortBy:'publicationDate',sortDirection:'desc'});setDraft({});setShowFilters(true);void persist(next);
+  };
   const exportRows=async(format:'csv'|'xlsx')=>{ if(!results?.length)return; try { const XLSX=await import('xlsx'); const rows=displayed.map(item=>Object.fromEntries(columnOrder.map(key=>[columnLabel(key),item[key] ?? '']))); const sheet=XLSX.utils.json_to_sheet(rows); const book=XLSX.utils.book_new(); XLSX.utils.book_append_sheet(book,sheet,'Oportunidades'); XLSX.writeFile(book,`oportunidades.${format}`,{bookType:format}); } catch {showToast(en?'Could not export results.':'No se pudieron exportar los resultados.','error');} };
   const moveColumn=(key:SecopColumn,delta:number)=>setColumnOrder(current=>{const next=[...current],index=next.indexOf(key),target=index+delta;if(target<0||target>=next.length)return current;[next[index],next[target]]=[next[target],next[index]];return next;});
   const save=async(process:SecopProcess,ids:string[])=>{setSaving(process.id);try{const result=await createOpportunityProject(request,process,ids);setSelected(null);if(result.existing){showToast(en?'Opened the saved project.':'Abriste el proyecto guardado.','info');onCreated(result.project.id);return;}showToast(ids.length?(en?`Project created. Downloading ${ids.length} document(s)…`:`Proyecto creado. Descargando ${ids.length} documento(s)…`):(en?'Project created.':'Proyecto creado.'),'success');onCreated(result.project.id);}catch(error){const conflict=(error as Error & {status?:number}).status===409;showToast(conflict?(en?'This opportunity is already saved in your projects.':'Esta oportunidad ya está guardada en tus proyectos.'):(en?'Could not create the project.':'No se pudo crear el proyecto.'),'error');}finally{setSaving('');}};
-  const activeFilterCount = (form.dataset !== (market === 'ES' ? 'placsp' : 'secop-ii') ? 1 : 0) + (form.cpvCode.trim() ? 1 : 0) + (form.entity.trim() ? 1 : 0) + (form.reference.trim() ? 1 : 0) + (form.contractType ? 1 : 0) + (form.euFunded ? 1 : 0) + form.department.length + form.modality.length + form.status.length + (form.minValue ? 1 : 0) + (form.maxValue ? 1 : 0) + (form.publicationYear ? 1 : 0) + (form.fromDate ? 1 : 0);
+  const activeFilterCount = (form.dataset !== opportunityDatasets[market][0] ? 1 : 0) + (form.cpvCode.trim() ? 1 : 0) + (form.entity.trim() ? 1 : 0) + (form.reference.trim() ? 1 : 0) + (form.contractType ? 1 : 0) + (form.euFunded ? 1 : 0) + form.department.length + form.modality.length + form.status.length + (form.minValue ? 1 : 0) + (form.maxValue ? 1 : 0) + (form.publicationYear ? 1 : 0) + (form.fromDate ? 1 : 0);
   const searchPolicy = opportunitySearchPolicies[form.dataset];
   const hasAnyInput = Boolean(form.keyword.trim() || activeFilterCount || results);
   return <section className="web-secop-search">
@@ -260,7 +353,7 @@ export default function WebSecop({ language, market = 'ALL', savedProjects, onCr
       <input type="checkbox" checked={query.openOnly ?? searchPolicy.defaultOpenOnly} disabled={loading} onChange={event=>changeQuery({openOnly:event.target.checked})}/>
       {en?'Open for bids only':'Solo abiertas para presentar oferta'}
     </label>}
-    {showFilters && <div className="web-secop-filters"><div className="web-admin-sheet-field"><span>{en?'Dataset':'Fuente'}</span><SelectField value={form.dataset} aria-label={en?'Dataset':'Fuente'} options={datasetOptions} onChange={value=>{const nextDataset=value as SecopDataset;const nextContractType=nextDataset==='ted'?(['','1','2','3'].includes(form.contractType)?form.contractType:''):nextDataset==='placsp'?form.contractType:'';setForm({...form,dataset:nextDataset,publicationYear:'',department:nextDataset==='ted'?['España (ESP)']:[],modality:[],status:[],...(nextDataset==='placsp'||nextDataset==='ted'?{contractType:nextContractType}:{cpvCode:'',entity:'',reference:'',contractType:'',euFunded:''})});}}/></div>{(['department','modality','status'] as const).map(key=><WebCategoryFilter key={`${form.dataset}-${key}`} label={columnLabel(key)} category={key} dataset={form.dataset} value={form[key]} onChange={value=>setForm({...form,[key]:value})} language={language}/>)}{showSpainEuFilters && <><label>{en?'CPV code':'Código CPV'}<Input value={form.cpvCode} maxLength={20} placeholder={en?'e.g. 72000000':'Ej. 72000000'} onChange={e=>setForm({...form,cpvCode:e.target.value})}/></label><label>{en?'Contracting authority':'Órgano de contratación'}<Input value={form.entity} maxLength={300} placeholder={en?'e.g. Ministry, city council…':'Ej. Ministerio, ayuntamiento…'} onChange={e=>setForm({...form,entity:e.target.value})}/></label><label>{en?'Reference':'Expediente'}<Input value={form.reference} maxLength={300} placeholder={en?'e.g. 2026/001':'Ej. 2026/001'} onChange={e=>setForm({...form,reference:e.target.value})}/></label><div className="web-admin-sheet-field"><span>{en?'Contract type':'Tipo de contrato'}</span><SelectField value={form.contractType} aria-label={en?'Contract type':'Tipo de contrato'} options={tedDataset?tedContractTypeOptions:contractTypeOptions} onChange={value=>setForm({...form,contractType:value})}/></div><div className="web-admin-sheet-field"><span>{en?'EU funding':'Financiación UE'}</span><SelectField value={form.euFunded} aria-label={en?'EU funding':'Financiación UE'} options={euFundedOptions} onChange={value=>setForm({...form,euFunded:value})}/></div></>}<label>{en?'Minimum value':'Valor mínimo'}<Input type="number" min="0" value={form.minValue} onChange={e=>setForm({...form,minValue:e.target.value})}/></label><label>{en?'Maximum value':'Valor máximo'}<Input type="number" min="0" value={form.maxValue} onChange={e=>setForm({...form,maxValue:e.target.value})}/></label>{tedDataset && <label>{en?'Publication year':'Año de publicación'}<Input type="text" inputMode="numeric" maxLength={4} pattern="[0-9]{4}" placeholder={en?'YYYY':'AAAA'} value={form.publicationYear} onChange={e=>setForm({...form,publicationYear:e.target.value})}/></label>}<label>{en?'Published from':'Publicado desde'}<Input type="date" value={form.fromDate} onChange={e=>setForm({...form,fromDate:e.target.value})}/></label><p className="web-secop-note">{en?'Values are compared without currency conversion. Verify the currency in the source.':'Los valores se comparan sin convertir monedas. Verifica la moneda en la fuente.'}</p></div>}
+    {showFilters && <div className="web-secop-filters"><div className="web-admin-sheet-field"><span>{en?'Dataset':'Fuente'}</span><SelectField value={form.dataset} aria-label={en?'Dataset':'Fuente'} options={datasetOptions} onChange={value=>{const nextDataset=value as SecopDataset;const nextContractType=nextDataset==='ted'?(['','1','2','3'].includes(form.contractType)?form.contractType:''):nextDataset==='placsp'?form.contractType:'';setForm({...form,dataset:nextDataset,publicationYear:'',department:[],modality:[],status:[],...(nextDataset==='placsp'||nextDataset==='ted'?{contractType:nextContractType}:{cpvCode:'',entity:'',reference:'',contractType:'',euFunded:''})});}}/></div>{searchCategories.filter(key=>key!=='department'||!tedDataset).map(key=><WebCategoryFilter key={`${form.dataset}-${key}`} label={columnLabel(key)} category={key} dataset={form.dataset} value={form[key]} onChange={value=>setForm({...form,[key]:value})} language={language}/>)}{showSpainEuFilters && <><label>{en?'CPV code':'Código CPV'}<Input value={form.cpvCode} maxLength={20} placeholder={en?'e.g. 72000000':'Ej. 72000000'} onChange={e=>setForm({...form,cpvCode:e.target.value})}/></label><label>{en?'Contracting authority':'Órgano de contratación'}<Input value={form.entity} maxLength={300} placeholder={en?'e.g. Ministry, city council…':'Ej. Ministerio, ayuntamiento…'} onChange={e=>setForm({...form,entity:e.target.value})}/></label><label>{en?'Reference':'Expediente'}<Input value={form.reference} maxLength={300} placeholder={en?'e.g. 2026/001':'Ej. 2026/001'} onChange={e=>setForm({...form,reference:e.target.value})}/></label><div className="web-admin-sheet-field"><span>{en?'Contract type':'Tipo de contrato'}</span><SelectField value={form.contractType} aria-label={en?'Contract type':'Tipo de contrato'} options={tedDataset?tedContractTypeOptions:contractTypeOptions} onChange={value=>setForm({...form,contractType:value})}/></div><div className="web-admin-sheet-field"><span>{en?'EU funding':'Financiación UE'}</span><SelectField value={form.euFunded} aria-label={en?'EU funding':'Financiación UE'} options={euFundedOptions} onChange={value=>setForm({...form,euFunded:value})}/></div></>}<label>{en?'Minimum value':'Valor mínimo'}<Input type="number" min="0" value={form.minValue} onChange={e=>setForm({...form,minValue:e.target.value})}/></label><label>{en?'Maximum value':'Valor máximo'}<Input type="number" min="0" value={form.maxValue} onChange={e=>setForm({...form,maxValue:e.target.value})}/></label>{tedDataset && <label>{en?'Publication year':'Año de publicación'}<Input type="text" inputMode="numeric" maxLength={4} pattern="[0-9]{4}" placeholder={en?'YYYY':'AAAA'} value={form.publicationYear} onChange={e=>setForm({...form,publicationYear:e.target.value})}/></label>}<label>{en?'Published from':'Publicado desde'}<Input type="date" value={form.fromDate} onChange={e=>setForm({...form,fromDate:e.target.value})}/></label><p className="web-secop-note">{en?'Values are compared without currency conversion. Verify the currency in the source.':'Los valores se comparan sin convertir monedas. Verifica la moneda en la fuente.'}</p></div>}
   </form>
   {searchError && <p role="alert" className="web-secop-search-error">{searchError==='timeout'?secopTimeoutMessage:(en?'Could not retrieve opportunities. Check your connection and try Search again.':'No se pudieron consultar las oportunidades. Revisa tu conexión y vuelve a pulsar Buscar.')}</p>}
   {loading&&!appendInFlight.current&&<WebLoading message={en?`Searching ${sourceDisplayName(form.dataset, language)}…`:`Buscando en ${sourceDisplayName(form.dataset, language)}…`} detail={en?'Retrieving opportunities matching your filters.':'Consultamos las oportunidades que coinciden con tus filtros.'}/>}

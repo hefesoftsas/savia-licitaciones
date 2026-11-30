@@ -22,6 +22,6 @@ export function navigationSearch({view,project,tab,step,opportunity,projectMode,
   if(tab==='prepare' && (projectMode==='autopilot' || projectMode==='detailed'))params.set('mode',projectMode);
   if(tab==='reviews'&&['duplicates','rejection'].includes(reviewFocus))params.set('review',reviewFocus);
  }
- if(view==='secop'){params.set('opportunity',opportunity);const current=new URLSearchParams(globalThis.location?.search||'');for(const key of ['search','dataset','keyword','department','modality','status','fromDate','minValue','maxValue','sortBy','sortDirection','filters'])for(const value of current.getAll(key))params.append(key,value);}
+ if(view==='secop'){params.set('opportunity',opportunity);const current=new URLSearchParams(globalThis.location?.search||'');for(const key of ['searchMarket','search','dataset','keyword','cpvCode','entity','reference','contractType','euFunded','department','modality','status','fromDate','publicationYear','minValue','maxValue','sortBy','sortDirection','openOnly','filters'])for(const value of current.getAll(key))params.append(key,value);}
  return `?${params}`;
 }

@@ -173,6 +173,7 @@ test('web-api integra TED Europa como fuente propia y dentro de PLACSP con detal
       'internal-identifier-proc': 'URA/EUS/2026',
       'title-proc': { spa: 'Asistencia técnica inundaciones Euskadi' },
       'buyer-name': { spa: ['Agencia Vasca del Agua'] },
+      'buyer-country': ['ESP'],
       'classification-cpv': ['71311100'],
       'contract-nature': ['services'],
       'procedure-type': 'open',
@@ -258,6 +259,11 @@ test('web-api integra TED Europa como fuente propia y dentro de PLACSP con detal
         if (q.includes('publication-number = 800111-2026')) {
           return Response.json({ notices: [franceNotice], totalNoticeCount: 1 });
         }
+        if (q.includes('ambito-pais')) {
+          return Response.json({ notices: [euskadiNotice, {
+            ...franceNotice, 'place-of-performance-country-lot': ['ESP'],
+          }], totalNoticeCount: 2 });
+        }
         if (q.includes('IN (FRA)')) {
           return Response.json({ notices: [franceNotice], totalNoticeCount: 1 });
         }
@@ -269,9 +275,13 @@ test('web-api integra TED Europa como fuente propia y dentro de PLACSP con detal
           });
         }
         if (q.includes('FT ~ "inundaciones"')) {
+          const notices = [euskadiNotice, dupByUrlNotice, dupByRefEntityNotice];
+          if (!q.includes('place-of-performance-country-lot') && q.includes('buyer-country IN (ESP)')) {
+            notices.push({...franceNotice, 'place-of-performance-country-lot': ['ESP']});
+          }
           return Response.json({
-            notices: [euskadiNotice, dupByUrlNotice, dupByRefEntityNotice],
-            totalNoticeCount: 3,
+            notices,
+            totalNoticeCount: notices.length,
           });
         }
         return Response.json({ notices: [euskadiNotice], totalNoticeCount: 1 });
@@ -395,6 +405,19 @@ test('web-api integra TED Europa como fuente propia y dentro de PLACSP con detal
     assert.equal(frData.items[0].source, 'ted');
     assert.equal(frData.items[0].country, 'FR');
 
+    const beforeMismatch = tedQueries.length;
+    const crossMarket = await post('/api/secop/search', { dataset:'ted', market:'CO' }, cookie);
+    assert.equal(crossMarket.status,400);
+    assert.equal(tedQueries.length,beforeMismatch);
+
+    const spanishSearch = await post('/api/secop/search', {
+      dataset:'ted', market:'ES', keyword:'ambito-pais', department:['Francia (FRA)'], openOnly:true,
+    }, cookie);
+    assert.equal(spanishSearch.status,200);
+    assert.deepEqual((await spanishSearch.json()).data.items.map(item=>item.id),['ted:70899-2026']);
+    assert.match(tedQueries.at(-1).query,/buyer-country IN \(ESP\)/);
+    assert.doesNotMatch(tedQueries.at(-1).query,/\bFRA\b|place-of-performance-country-lot/);
+
     const tedPage1 = await (await post('/api/secop/search', {
       dataset: 'ted', keyword: 'paginacion-ted', department: [], openOnly: true, offset: 0,
     }, cookie)).json();
@@ -422,6 +445,14 @@ test('web-api integra TED Europa como fuente propia y dentro de PLACSP con detal
     const mergedTed = hybridItems.find(item => item.id === 'ted:70899-2026');
     assert.equal(mergedTed.source, 'ted');
     assert.equal(mergedTed.territory, 'País Vasco');
+
+    const scopedHybrid = await post('/api/secop/search', {
+      dataset:'placsp', market:'ES', keyword:'inundaciones', openOnly:true, fresh:true,
+    }, cookie);
+    assert.equal(scopedHybrid.status,200);
+    assert.deepEqual((await scopedHybrid.json()).data.items.filter(item=>item.source==='ted').map(item=>item.id),['ted:70899-2026']);
+    assert.match(tedQueries.at(-1).query,/buyer-country IN \(ESP\)/);
+    assert.doesNotMatch(tedQueries.at(-1).query,/place-of-performance-country-lot/);
 
     // 4. Detail + document catalog (PLACSP pliego resolved + official TED PDF)
     const detail = await req('/api/secop/detail?source=ted&id=ted%3A70899-2026', { headers: { cookie } });
