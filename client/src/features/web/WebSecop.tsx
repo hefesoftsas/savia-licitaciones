@@ -50,10 +50,10 @@ function subscribeToSearchLocation(update: () => void) {
   };
 }
 
-function clearSearchLocation(market?: OpportunityMarket, replace = false) {
+function clearSearchLocation(market: OpportunityMarket, replace = false) {
   const url = new URL(window.location.href);
   for (const key of searchKeys) url.searchParams.delete(key);
-  if (market) url.searchParams.set('searchMarket',market);
+  url.searchParams.set('searchMarket',market);
   if (url.href === window.location.href) return;
   if (replace) window.history.replaceState(null,'',url);
   else window.history.pushState(null,'',url);
@@ -298,6 +298,7 @@ function MarketSecop({ language, market, marketFixed, savedProjects, onCreated, 
     const restore=(event?:PopStateEvent)=>{
       const p=new URLSearchParams(window.location.search);
       if(p.get('view')!=='secop'||p.get('opportunity')==='suggestions')return;
+      if(!marketFixed && marketFromSearchLocation()!==market)return;
       if(!p.has('search')) {
         if(event) resetSearchState(blank(market));
         return;
@@ -305,10 +306,8 @@ function MarketSecop({ language, market, marketFixed, savedProjects, onCreated, 
       const dataset=p.get('dataset');
       const defaultForm=blank(market);
       if (dataset && marketForOpportunityDataset(dataset)!==market) {
-        if (marketFixed) {
-          clearSearchLocation(undefined,true);
-          if(event) resetSearchState(defaultForm);
-        }
+        clearSearchLocation(market,true);
+        if(event) resetSearchState(defaultForm);
         return;
       }
       const source=dataset as SecopDataset | null ?? defaultForm.dataset;
@@ -338,7 +337,7 @@ function MarketSecop({ language, market, marketFixed, savedProjects, onCreated, 
   const submit=(event:FormEvent)=>{event.preventDefault(); runSearch();};
   const changeQuery=(patch:Partial<SecopSearchParams>)=>{const next={...query,...patch};setQuery(next);if(active){const updated={...active,...next,limit:SEARCH_PAGE_SIZE,offset:0};saveSearchLink(updated);void execute(updated);}};
   const reset=()=>{
-    clearSearchLocation();
+    clearSearchLocation(market);
     const next=blank(market);
     resetSearchState(next);setShowFilters(true);void persist(next);
   };
