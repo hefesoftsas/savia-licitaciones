@@ -39,3 +39,16 @@ test('tender updates remain selected when reopening their link', () => {
   assert.equal(route.opportunity, 'changes');
   assert.equal(navigationSearch(route), '?view=secop&opportunity=changes');
 });
+
+test('opportunity navigation preserves the search country and scoped filters', () => {
+  const previous = globalThis.location;
+  const search = '?view=secop&opportunity=search&searchMarket=ES&search=1&dataset=ted&publicationYear=2026&cpvCode=71311100&openOnly=false';
+  try {
+    globalThis.location = {search};
+    const restored = new URLSearchParams(navigationSearch(readNavigation(search)));
+    assert.deepEqual(Object.fromEntries(restored),Object.fromEntries(new URLSearchParams(search)));
+  } finally {
+    if (previous) globalThis.location = previous;
+    else delete globalThis.location;
+  }
+});

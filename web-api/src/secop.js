@@ -41,6 +41,7 @@ import {
   spainProjectDocuments,
 } from './spain-documents.js';
 import placsp from '../../client/electron/services/placspService.cjs';
+import { marketForOpportunityDataset } from '../../client/src/shared/utils/opportunity-market.mjs';
 
 const sources = ['secop-ii', 'secop-i', 'contratos', 'placsp', 'ted'];
 const projectSources = ['secop-i', 'secop-ii', 'placsp', 'ted'];
@@ -301,6 +302,7 @@ export async function searchPlacspD1(env, params = {}, ownerId) {
   const tedPromise = tedEligible
     ? searchTedNotices(params, {
         defaultCountries: ['ESP'],
+        buyerCountry: params.market === 'ES' ? 'ESP' : undefined,
         spanishTerritories: params.department,
         openOnly: Boolean(deadlineCutoff),
         limit: Math.min(50, offset + limit),
@@ -376,6 +378,9 @@ export async function searchPlacspD1(env, params = {}, ownerId) {
     await upsertPlacspEntries(env, entries);
     where.push('id IN (SELECT value FROM json_each(?))');
     binds.push(JSON.stringify(entries.map(item => item.id)));
+  } else if (params.market === 'ES') {
+    // Historical TED rows in this cache do not record the buyer's country.
+    where.push("id NOT LIKE 'ted:%'");
   }
   const isPscpPublication = alias => `substr(${alias}.url, 1, 32) = 'https://contractaciopublica.cat/' AND instr(${alias}.url, '/detall-publicacio/') > 0`;
   const isPortalPublication = alias => `instr(${alias}.url, '/wps/poc') > 0 AND instr(${alias}.url, 'idEvl=') > 0`;
@@ -543,8 +548,11 @@ export async function searchPlacspD1(env, params = {}, ownerId) {
 
 async function getPlacspCategories(env, category) {
   try { await syncPlacspFeed(env); } catch { /* return whatever is cached in D1 */ }
-  const col = category === 'department' ? 'territory' : category === 'modality' ? 'modality' : 'status';
-  const rows = await env.DB.prepare(`SELECT DISTINCT ${col} AS val FROM placsp_tenders WHERE ${col} <> '' ORDER BY val LIMIT 500`).all();
+  const territory = category === 'department';
+  const col = territory ? 'territory' : category === 'modality' ? 'modality' : 'status';
+  const spanishTerritories = territory ? "AND (id NOT LIKE 'ted:%' OR territory IN (SELECT value FROM json_each(?)))" : '';
+  const statement = env.DB.prepare(`SELECT DISTINCT ${col} AS val FROM placsp_tenders WHERE ${col} <> '' ${spanishTerritories} ORDER BY val LIMIT 500`);
+  const rows = await (territory ? statement.bind(JSON.stringify(PLACSP_TERRITORY_DEFAULTS)) : statement).all();
   const values = (rows.results || []).map(r => r.val);
   if (values.length) return { success: true, data: values, message: 'ok' };
   const defaults = category === 'department'
@@ -644,6 +652,7 @@ export async function searchTed(env, params = {}, ownerId) {
     try {
       const live = await searchTedNotices(safeParams, {
         defaultCountries: ['ESP'],
+        buyerCountry: safeParams.market === 'ES' ? 'ESP' : undefined,
         openOnly: safeParams.openOnly === true,
         limit: safeParams.limit,
         offset: safeParams.offset,
@@ -666,7 +675,8 @@ export async function secopCategories(request, env) {
   const url = new URL(request.url), dataset = url.searchParams.get('dataset'), category = url.searchParams.get('category');
   if (!sources.includes(dataset) || !categoryNames.includes(category)) return Response.json({error:'invalid_category'},{status:400});
   if (dataset === 'placsp') {
-    const result = await cached(env, `category:placsp:${category}`, 30*60*1000, () => getPlacspCategories(env, category));
+    const key = category === 'department' ? 'category:placsp:spanish-territories' : `category:placsp:${category}`;
+    const result = await cached(env, key, 30*60*1000, () => getPlacspCategories(env, category));
     return Response.json(result, { status: result.success ? 200 : 502 });
   }
   if (dataset === 'ted') {
@@ -685,10 +695,15 @@ async function searchCacheHash(value) {
   return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2,'0')).join('');
 }
 
-export async function searchSecop(request, env, ownerId) {
+export async function searchSecop(request, env, ownerId, tenantCountry) {
   if (request.method !== 'POST') return new Response('Method not allowed', { status: 405 });
   if (!sameOrigin(request, env)) return Response.json({ error: 'invalid_origin' }, { status: 403 });
   const input = await body(request);
+  if (input?.market !== undefined && !['CO','ES','ALL'].includes(input.market)) return Response.json({ error:'invalid_market' }, { status:400 });
+  const market = tenantCountry === 'ES' || tenantCountry === 'CO' ? tenantCountry : input?.market;
+  if ((market === 'ES' || market === 'CO') && marketForOpportunityDataset(input?.dataset) !== market) {
+    return Response.json({ error:'dataset_outside_market' }, { status:400 });
+  }
   const badCategory = key => input[key] !== undefined && !(typeof input[key] === 'string' && input[key].length <= 300) && !(Array.isArray(input[key]) && input[key].length <= 100 && input[key].every(x => typeof x === 'string' && x.length <= 300));
   if (input?.publicationYear !== undefined && input.publicationYear !== '' &&
       (input.dataset !== 'ted' || typeof input.publicationYear !== 'string' || !/^\d{4}$/.test(input.publicationYear))) {
@@ -696,6 +711,7 @@ export async function searchSecop(request, env, ownerId) {
   }
   if (!input || (input.openOnly !== undefined && typeof input.openOnly !== 'boolean') || (input.limit !== undefined && (!Number.isInteger(input.limit) || input.limit < 1 || input.limit > 50)) || !sources.includes(input.dataset) || categoryNames.some(badCategory) || badCategory('territory') || ['keyword','fromDate','classificationClass','cpvCode','entity','reference'].some(key => input[key] !== undefined && (typeof input[key] !== 'string' || input[key].length > 300)) || (input.contractType !== undefined && (typeof input.contractType !== 'string' || (input.contractType !== '' && !PLACSP_CONTRACT_TYPE_CODES.includes(input.contractType)))) || (input.euFunded !== undefined && (typeof input.euFunded !== 'string' || !['', 'EU', 'NO-EU'].includes(input.euFunded))) || (input.fromDate && !/^\d{4}-\d{2}-\d{2}$/.test(input.fromDate)) || ['minValue','maxValue'].some(key => input[key] !== undefined && (!Number.isFinite(input[key]) || input[key] < 0)) || !Number.isInteger(input.offset ?? 0) || (input.offset ?? 0) < 0 || (input.offset ?? 0) > 100000 || (input.sortBy && !columnNames.includes(input.sortBy)) || (input.sortDirection && !['asc','desc'].includes(input.sortDirection)) || (input.columnFilters && (typeof input.columnFilters !== 'object' || Array.isArray(input.columnFilters) || Object.entries(input.columnFilters).some(([k,v]) => !columnNames.includes(k) || typeof v !== 'string' || v.length > 300)))) return Response.json({ error: 'invalid_search' }, { status: 400 });
   const params = { dataset: input.dataset, limit: input.limit ?? 20, offset: input.offset ?? 0 };
+  if (market === 'ES' || market === 'CO') params.market = market;
   for (const key of ['keyword', ...categoryNames, 'fromDate', 'minValue', 'maxValue', 'sortBy', 'sortDirection', 'columnFilters', 'classificationClass', 'entity', 'reference', 'contractType', 'euFunded']) if (input[key] !== undefined) params[key] = input[key];
   if (input.cpvCode !== undefined && params.classificationClass === undefined) params.classificationClass = input.cpvCode;
   if (input.territory !== undefined && params.department === undefined) params.department = input.territory;

@@ -936,7 +936,7 @@ const apiWorker = {
     if (['/api/secop/search','/api/secop/preferences','/api/secop/categories','/api/secop/detail','/api/secop/documents','/api/secop/placsp/sync'].includes(url.pathname) || url.pathname === '/api/projects/from-secop' || projectSecop) {
       const session = await getScopedSession();
       if (!session) return privateResponse(Response.json({ error: 'unauthorized' }, { status: 401 }));
-      if (url.pathname === '/api/secop/search') return privateResponse(await searchSecop(request, env, session.workspaceId));
+      if (url.pathname === '/api/secop/search') return privateResponse(await searchSecop(request, env, session.workspaceId, session.tenant?.country));
       if (url.pathname === '/api/secop/preferences') return privateResponse(await secopPreferences(request, env, session.workspaceId));
       if (url.pathname === '/api/secop/categories') return privateResponse(await secopCategories(request, env));
       if (url.pathname === '/api/secop/detail') return privateResponse(await secopDetail(request, env));

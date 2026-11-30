@@ -458,6 +458,8 @@ test('web-api sincroniza PLACSP en D1, busca por CPV/territorio e importa pliego
     assert.equal(tender.source, 'placsp');
     assert.equal(tender.currency, 'EUR');
 
+    await db.prepare('INSERT INTO placsp_tenders (id,title,territory,synced_at) VALUES (?,?,?,?)')
+      .bind('ted:foreign-territory','Anuncio histórico de TED','Francia',Date.now()).run();
     const catRes = await req('/api/secop/categories?dataset=placsp&category=department', { headers: { cookie } });
     assert.equal(catRes.status, 200);
     assert.deepEqual((await catRes.json()).data, ['Comunidad de Madrid']);

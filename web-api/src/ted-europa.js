@@ -284,7 +284,7 @@ export function escapeTedPhrase(value) {
 
 export function buildTedExpertQuery(
   params = {},
-  { defaultCountries = null, spanishTerritories = null, openOnly = false } = {}
+  { defaultCountries = null, spanishTerritories = null, buyerCountry, openOnly = false } = {}
 ) {
   const clauses = [];
 
@@ -313,7 +313,9 @@ export function buildTedExpertQuery(
     : (hasExplicitDeptArray && (spanishTerritories === null || spanishTerritories === undefined))
       ? []
       : (defaultCountries || []);
-  if (effectiveCountries.length) {
+  if (buyerCountry) {
+    clauses.push(`buyer-country IN (${buyerCountry})`);
+  } else if (effectiveCountries.length) {
     const joined = effectiveCountries.join(' ');
     clauses.push(`(place-of-performance-country-lot IN (${joined}) OR buyer-country IN (${joined}))`);
   }
@@ -666,6 +668,7 @@ export async function searchTedNotices(
   {
     defaultCountries = null,
     spanishTerritories = null,
+    buyerCountry,
     openOnly = params.openOnly !== false,
     limit = params.limit ?? 20,
     offset = params.offset ?? 0,
@@ -677,7 +680,7 @@ export async function searchTedNotices(
   const safeLimit = Math.min(Math.max(Math.floor(Number(limit) || 20), 1), 100);
   const safeOffset = Math.max(Math.floor(Number(offset) || 0), 0);
   const page = Math.floor(safeOffset / safeLimit) + 1;
-  const query = buildTedExpertQuery(params, { defaultCountries, spanishTerritories, openOnly });
+  const query = buildTedExpertQuery(params, { defaultCountries, spanishTerritories, buyerCountry, openOnly });
 
   const response = await fetchImpl(TED_SEARCH_URL, {
     method: 'POST',
@@ -703,6 +706,7 @@ export async function searchTedNotices(
   const preferredNuts = spanishTerritories ? parseSpanishNutsPrefixes(spanishTerritories) : [];
 
   let items = rawNotices
+    .filter(notice => !buyerCountry || firstString(notice['buyer-country']).toUpperCase() === buyerCountry)
     .map(notice => mapTedNoticeToProcess(notice, { language, now, preferredNuts }))
     .filter(Boolean);
 
