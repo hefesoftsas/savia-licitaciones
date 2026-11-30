@@ -12,7 +12,8 @@ export function readNavigation(search) {
  }
  const review=params.get('review');
  const reviewFocus=inProject&&tab==='reviews'&&['duplicates','rejection'].includes(review)?review:null;
- return {view,project,tab,projectMode,reviewFocus,step:step<0?null:step,opportunity:params.get('opportunity')==='suggestions'?'suggestions':'search'};
+ const opportunity=params.get('opportunity');
+ return {view,project,tab,projectMode,reviewFocus,step:step<0?null:step,opportunity:['suggestions','changes'].includes(opportunity)?opportunity:'search'};
 }
 export function navigationSearch({view,project,tab,step,opportunity,projectMode,reviewFocus}) {
  const params=new URLSearchParams();params.set('view',view);

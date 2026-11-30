@@ -33,3 +33,9 @@ test('unknown or incomplete routes use safe defaults',()=>{assert.deepEqual(read
 
 test('tracking links return to the selected project',()=>{const route={view:'projects',projectMode:'detailed',reviewFocus:null,project:'project-1',tab:'tracking',step:null,opportunity:'search'};assert.deepEqual(readNavigation(navigationSearch(route)),route);});
 test('project feasibility links preserve the selected project',()=>{const route={view:'projects',projectMode:'detailed',reviewFocus:null,project:'project-1',tab:'feasibility',step:null,opportunity:'search'};assert.deepEqual(readNavigation(navigationSearch(route)),route);});
+
+test('tender updates remain selected when reopening their link', () => {
+  const route = readNavigation('?view=secop&opportunity=changes');
+  assert.equal(route.opportunity, 'changes');
+  assert.equal(navigationSearch(route), '?view=secop&opportunity=changes');
+});

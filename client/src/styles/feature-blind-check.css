@@ -26,8 +26,6 @@
   .blind-check-page.is-preset .blind-preset-action { flex: none; min-width: 36px; width: 36px; padding-inline: 9px; }
   .blind-check-page.is-preset .blind-preset-action > span { display: none; }
   .blind-check-page.is-preset .blind-check-step-panel { padding: 12px; }
-  .blind-check-page.is-preset .blind-check-preset-editor .content-generation-config-list,
-  .blind-check-page.is-preset .blind-check-preset-editor .content-generation-config-group { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* Shared Step02-04 layout (components/StepLayout.tsx): header card, tabs, and content card. The content card fills remaining height and scrolls internally. */
@@ -194,6 +192,7 @@
 }
 
 .blind-check-preset-editor {
+  container: blind-preset-fields / inline-size;
   display: grid;
   gap: 24px;
 }
@@ -228,6 +227,16 @@
 
 .blind-check-preset-editor .content-generation-config-row select {
   width: 168px;
+}
+
+@container blind-preset-fields (max-width: 600px) {
+  .blind-check-preset-editor .content-generation-config-list,
+  .blind-check-preset-editor .content-generation-config-group { grid-template-columns: minmax(0, 1fr); }
+}
+
+@container blind-preset-fields (max-width: 420px) {
+  .blind-check-preset-editor .content-generation-config-row:has(select) { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .blind-check-preset-editor .content-generation-config-row select { width: 100%; min-width: 0; }
 }
 
 .blind-check-number-control {
