@@ -1,7 +1,7 @@
-const version = '0.1.0';
+const version = '0.1.1';
 const checksums = {
-  arm64: 'd489433459412ad5b08782147f413c848271f685c71616cdca7f6b7ef8357711',
-  x64: 'bd5169a5b5b27a6043dddadfd9e3e14e11a57494470f72b062008485722545d2',
+  arm64: 'a27f196d3bb4e00b916860e6b99d86ca3ca8fdc7453421a14a90a1c5625f1457',
+  x64: '810eef29b802ffc8635df0356a5d91ae26650bfabebef882d3e2e2935537aedd',
 };
 
 export function getMacConsoleInstaller(arch: keyof typeof checksums) {
