@@ -70,6 +70,45 @@ export const PLACSP_TERRITORY_DEFAULTS = [
   'Melilla',
 ];
 
+// INE provinces and Spanish NUTS labels from PLACSP's CODICE catalog, including local spellings.
+const SPANISH_TERRITORY_LABELS = new Set([
+  ...PLACSP_TERRITORY_DEFAULTS,
+  'España', 'Espanya', 'A Coruña', 'Coruña, A', 'Albacete', 'Alicante/Alacant', 'Almería',
+  'Araba/Álava', 'Ávila', 'Badajoz', 'Barcelona', 'Bizkaia', 'Burgos', 'Cáceres', 'Cádiz',
+  'Castellón/Castelló', 'Ciudad Real', 'Córdoba', 'Cuenca', 'Gipuzkoa', 'Girona', 'Granada',
+  'Guadalajara', 'Huelva', 'Huesca', 'Jaén', 'Las Palmas', 'Palmas, Las', 'León', 'Lleida',
+  'Lugo', 'Madrid', 'Málaga', 'Murcia', 'Ourense', 'Palencia', 'Pontevedra', 'Salamanca',
+  'Santa Cruz de Tenerife', 'Segovia', 'Sevilla', 'Soria', 'Tarragona', 'Teruel', 'Toledo',
+  'Valencia/València', 'Valladolid', 'Zamora', 'Zaragoza',
+  'Catalunya', 'Castilla-LaMancha', 'Principado de Asturias', 'Comunidad Foral de Navarra',
+  'Ciudad de Ceuta', 'Ciudad de Melilla', 'Noroeste', 'Noreste', 'Centro (ES)', 'Este', 'Sur',
+  'Euskadi', 'Islas Baleares',
+  'Fuerteventura', 'Gran Canaria', 'Lanzarote', 'Tenerife', 'La Palma', 'La Gomera', 'El Hierro',
+  'Mallorca', 'Menorca', 'Ibiza', 'Eivissa', 'Formentera', 'Eivissa y Formentera',
+].flatMap(label => [foldLabel(label), ...label.split('/').map(foldLabel)]));
+
+export async function fetchSpanishPscpTerritories(endpoint) {
+  const url = new URL(endpoint);
+  url.search = new URLSearchParams({
+    $select: 'lloc_execucio,codi_nuts',
+    $where: "lloc_execucio IS NOT NULL AND codi_nuts LIKE 'ES%'",
+    $group: 'lloc_execucio,codi_nuts',
+    $limit: '5000',
+  }).toString();
+  const response = await fetch(url, {signal: AbortSignal.timeout(7000)});
+  if (!response.ok) return {success: false, data: []};
+  const rows = await response.json();
+  if (!Array.isArray(rows)) return {success: false, data: []};
+  const data = rows.filter(row => /^ES(?:[0-9][A-Z0-9]{0,2})?$/.test(row?.codi_nuts) && typeof row.lloc_execucio === 'string')
+    .map(row => foldLabel(row.lloc_execucio)).filter(Boolean);
+  return {success: data.length > 0, data};
+}
+
+export function filterSpanishPlacspTerritories(values, pscpTerritories) {
+  const known = new Set([...SPANISH_TERRITORY_LABELS, ...pscpTerritories]);
+  return values.filter(value => known.has(foldLabel(value)) || value.split(' - ').every(part => known.has(foldLabel(part))));
+}
+
 const PROCEDURES_BY_LABEL = new Map([
   ['abierto', ['1', 'Abierto']],
   ['restringido', ['2', 'Restringido']],
