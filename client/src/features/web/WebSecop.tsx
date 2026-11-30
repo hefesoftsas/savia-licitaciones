@@ -9,7 +9,7 @@ import {createOpportunityProject} from './opportunity-import.mjs';
 import { loadOpportunityRup, opportunityRows, opportunityMatch } from './opportunity-rup.mjs';
 import { formatDeadline, formatDateValue, formatSecopValue, isSpainMarket, officialTenderUrl, sourceDisplayName } from './secop/secopValue.mjs';
 import type { ProcurementMarket, SecopColumn, SecopDataset, SecopSearchParams } from '@/shared/types/secop';
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
 import type { SecopProcess } from '@/shared/types/secop';
 import {ActionButton as Button} from '@/shared/ui/ActionButton';
 import AppDialog from '@/shared/ui/AppDialog';
@@ -39,6 +39,15 @@ function marketFromSearchLocation(): OpportunityMarket {
   const params = new URLSearchParams(window.location.search);
   const country = params.get('searchMarket');
   return country === 'CO' || country === 'ES' ? country : marketForOpportunityDataset(params.get('dataset')) ?? 'CO';
+}
+
+function subscribeToSearchLocation(update: () => void) {
+  window.addEventListener('popstate',update);
+  window.addEventListener('savia:route-detail',update);
+  return () => {
+    window.removeEventListener('popstate',update);
+    window.removeEventListener('savia:route-detail',update);
+  };
 }
 
 function clearSearchLocation(market?: OpportunityMarket, replace = false) {
@@ -152,22 +161,14 @@ function formatCell(item: SecopProcess, key: SecopColumn, language: Locale) {
 type SecopProps = { language: Locale; market?: ProcurementMarket; savedProjects?: Record<string, string>; onCreated: (id: string) => void; onOpenProject?: (id: string) => void };
 
 export default function WebSecop({market = 'ALL', ...props}: SecopProps) {
-  const [selection,setSelection] = useState(marketFromSearchLocation);
+  const selection = useSyncExternalStore(subscribeToSearchLocation,marketFromSearchLocation);
   const marketFixed = market !== 'ALL';
   const country = marketFixed ? market : selection;
   const en = props.language === 'en';
-  useEffect(() => {
-    if (marketFixed) return;
-    const restoreMarket = () => setSelection(marketFromSearchLocation());
-    window.addEventListener('popstate',restoreMarket);
-    return () => window.removeEventListener('popstate',restoreMarket);
-  },[marketFixed]);
   return <>
     {!marketFixed && <div className="web-inline" role="group" aria-label={en ? 'Search country' : 'País de búsqueda'}>
       {(['CO','ES'] as const).map(value => <Button key={value} type="button" size="sm" variant={country===value?'secondary':'outline'} aria-pressed={country===value} onClick={() => {
-        if (value===country) return;
-        clearSearchLocation(value);
-        setSelection(value);
+        if (value!==country) clearSearchLocation(value);
       }}>{value==='CO' ? 'Colombia' : en ? 'Spain' : 'España'}</Button>)}
     </div>}
     <MarketSecop key={country + String(marketFixed)} {...props} market={country} marketFixed={marketFixed}/>
@@ -249,10 +250,10 @@ function MarketSecop({ language, market, marketFixed, savedProjects, onCreated, 
     setLoading(true);
     const activeSearch={...search,dataset,limit:search.limit ?? SEARCH_PAGE_SIZE};
     const policy=opportunitySearchPolicies[dataset];
+    const timeout=window.setTimeout(() => controller.abort(new DOMException('Search timed out','TimeoutError')),market==='ES' ? 45_000 : 35_000);
     try {
-      const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(market==='ES' ? 45_000 : 35_000)]);
       const result=await request<{data:{items:SecopProcess[];truncated:boolean}}>('/api/secop/search',{
-        method:'POST',signal,json:{...activeSearch,openOnly:policy ? (activeSearch.openOnly ?? policy.defaultOpenOnly) : undefined,language,fresh,market},
+        method:'POST',signal:controller.signal,json:{...activeSearch,openOnly:policy ? (activeSearch.openOnly ?? policy.defaultOpenOnly) : undefined,language,fresh,market},
       });
       if(id!==requestId.current)return;
       setResults(previous=>append?Array.from(new Map([...(previous||[]),...result.data.items].map(item=>[`${item.source}:${item.id}`,item])).values()):result.data.items);
@@ -266,6 +267,7 @@ function MarketSecop({ language, market, marketFixed, savedProjects, onCreated, 
       if(append)setPageError(type);
       else {setSearchError(type);setShowFilters(true);}
     } finally {
+      window.clearTimeout(timeout);
       if(id===requestId.current){appendInFlight.current=false;setLoading(false);}
     }
   };
@@ -287,14 +289,26 @@ function MarketSecop({ language, market, marketFixed, savedProjects, onCreated, 
     window.history.pushState(null,'',url);
     window.dispatchEvent(new Event('savia:route-detail'));
   };
+  const resetSearchState=(next:Search)=>{
+    requestId.current++;searchController.current?.abort();appendInFlight.current=false;
+    setPageError(null);setSearchError(null);setLoading(false);setForm(next);setResults(null);setActive(null);
+    setTruncated(false);setQuery({sortBy:'publicationDate',sortDirection:'desc'});setDraft({});
+  };
   useEffect(()=>{
-    const restore=()=>{
+    const restore=(event?:PopStateEvent)=>{
       const p=new URLSearchParams(window.location.search);
-      if(p.get('view')!=='secop'||p.get('opportunity')==='suggestions'||!p.has('search'))return;
+      if(p.get('view')!=='secop'||p.get('opportunity')==='suggestions')return;
+      if(!p.has('search')) {
+        if(event) resetSearchState(blank(market));
+        return;
+      }
       const dataset=p.get('dataset');
       const defaultForm=blank(market);
       if (dataset && marketForOpportunityDataset(dataset)!==market) {
-        if (marketFixed) clearSearchLocation(undefined,true);
+        if (marketFixed) {
+          clearSearchLocation(undefined,true);
+          if(event) resetSearchState(defaultForm);
+        }
         return;
       }
       const source=dataset as SecopDataset | null ?? defaultForm.dataset;
@@ -326,9 +340,7 @@ function MarketSecop({ language, market, marketFixed, savedProjects, onCreated, 
   const reset=()=>{
     clearSearchLocation();
     const next=blank(market);
-    requestId.current++;searchController.current?.abort();appendInFlight.current=false;
-    setPageError(null);setSearchError(null);setLoading(false);setForm(next);setResults(null);setActive(null);
-    setQuery({sortBy:'publicationDate',sortDirection:'desc'});setDraft({});setShowFilters(true);void persist(next);
+    resetSearchState(next);setShowFilters(true);void persist(next);
   };
   const exportRows=async(format:'csv'|'xlsx')=>{ if(!results?.length)return; try { const XLSX=await import('xlsx'); const rows=displayed.map(item=>Object.fromEntries(columnOrder.map(key=>[columnLabel(key),item[key] ?? '']))); const sheet=XLSX.utils.json_to_sheet(rows); const book=XLSX.utils.book_new(); XLSX.utils.book_append_sheet(book,sheet,'Oportunidades'); XLSX.writeFile(book,`oportunidades.${format}`,{bookType:format}); } catch {showToast(en?'Could not export results.':'No se pudieron exportar los resultados.','error');} };
   const moveColumn=(key:SecopColumn,delta:number)=>setColumnOrder(current=>{const next=[...current],index=next.indexOf(key),target=index+delta;if(target<0||target>=next.length)return current;[next[index],next[target]]=[next[target],next[index]];return next;});
