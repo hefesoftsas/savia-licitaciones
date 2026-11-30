@@ -1,0 +1,108 @@
+name: Build Savia Runner Console for macOS
+
+on:
+  push:
+    branches:
+      - feature/runner-consola-macos
+    tags:
+      - 'runner-console-v*'
+    paths:
+      - '.github/workflows/runner-console-macos.yml'
+      - 'runner/**'
+      - 'connector/verify-documents.mjs'
+      - 'client/assets/content-template-preview/**'
+      - 'client/electron/**'
+      - 'client/patches/**'
+      - 'client/scripts/**'
+      - 'client/vendor/agent-tools/**'
+      - 'client/brand.json'
+      - 'client/package.json'
+      - 'openxmlhelper/**'
+      - 'scripts/**'
+      - 'web-api/package.json'
+      - '.npmrc'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - 'LICENSE'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and verify macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+          - os: macos-15-intel
+            arch: x64
+    defaults:
+      run:
+        shell: bash
+    env:
+      SAVIA_TARGET_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.23.2
+          architecture: ${{ matrix.arch }}
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: pnpm/action-setup@v4
+      - name: Install verified dependencies
+        run: node scripts/install-dependencies.mjs
+      - name: Prepare OpenXML
+        run: node client/scripts/prepare-openxml-helper.cjs --platform darwin --arch "$SAVIA_TARGET_ARCH"
+      - name: Build executable package
+        run: |
+          SAVIA_RUNNER_VERSION=0.1.0
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            SAVIA_RUNNER_VERSION="${GITHUB_REF_NAME#runner-console-v}"
+          fi
+          if [[ ! "$SAVIA_RUNNER_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'Invalid Savia Runner Console version.' >&2
+            exit 1
+          fi
+
+          SAVIA_BUILD_DIR="$(mktemp -d "$RUNNER_TEMP/savia-runner-console.XXXXXX")"
+          SAVIA_BUNDLE="$SAVIA_BUILD_DIR/bundle"
+          SAVIA_PACKAGE="$SAVIA_BUILD_DIR/Savia-Runner-Consola-$SAVIA_RUNNER_VERSION-mac-$SAVIA_TARGET_ARCH.pkg"
+          pnpm run build:runner --output "$SAVIA_BUNDLE" --prepare-cache
+          node runner/macos/build.mjs --bundle "$SAVIA_BUNDLE" --output "$SAVIA_PACKAGE" --version "$SAVIA_RUNNER_VERSION"
+          printf 'SAVIA_PACKAGE=%s\n' "$SAVIA_PACKAGE" >> "$GITHUB_ENV"
+      - name: Verify the packaged runner in isolation
+        run: node runner/macos/verify.mjs --package "$SAVIA_PACKAGE" --arch "$SAVIA_TARGET_ARCH"
+      - name: Install and verify the CLI and offline document tools
+        run: |
+          bin_permissions="$(stat -f '%u:%g:%Lp' /usr/local/bin 2>/dev/null || true)"
+          lib_permissions="$(stat -f '%u:%g:%Lp' /usr/local/lib 2>/dev/null || true)"
+          sudo /usr/sbin/installer -pkg "$SAVIA_PACKAGE" -target /
+          if [[ -n "$bin_permissions" ]]; then
+            test "$bin_permissions" = "$(stat -f '%u:%g:%Lp' /usr/local/bin)"
+          fi
+          if [[ -n "$lib_permissions" ]]; then
+            test "$lib_permissions" = "$(stat -f '%u:%g:%Lp' /usr/local/lib)"
+          fi
+          /usr/local/bin/savia-runner --help
+          /usr/local/bin/savia-runner doctor
+          /usr/local/lib/savia-runner/bin/node connector/verify-documents.mjs /usr/local/lib/savia-runner
+          SAVIA_TEST_OPENXML=1 SAVIA_HEADLESS_RUNNER=1 \
+            SAVIA_OPENXML_TEST_EXE="/usr/local/lib/savia-runner/client/vendor/openxml-tools/darwin-$SAVIA_TARGET_ARCH/openxmlhelper" \
+            node --test --test-name-pattern='el runner convierte capítulos' runner/test/technical-plan-export.test.mjs
+      - name: Upload verified package
+        uses: actions/upload-artifact@v4
+        with:
+          name: savia-runner-console-mac-${{ matrix.arch }}
+          path: ${{ env.SAVIA_PACKAGE }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

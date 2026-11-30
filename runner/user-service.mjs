@@ -4,6 +4,9 @@ import {homedir} from 'node:os';
 import {dirname,isAbsolute,join,win32} from 'node:path';
 import {promisify} from 'node:util';
 const execute=promisify(execFile),marker='Savia runner user service; managed by Savia';
+const macLabel = profile => profile === 'console' ? 'com.savia.runner.console' : 'com.savia.runner';
+const serviceMarker = profile => profile === 'console' ? 'Savia runner console user service; managed by Savia' : marker;
+const consoleLogs = home => join(home, 'Library', 'Logs', 'Savia Runner');
 const xml=value=>value.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&apos;');
 const unit=value=>`"${value.replaceAll('\\','\\\\').replaceAll('"','\\"').replaceAll('%','%%').replaceAll('$',()=> '$$')}"`;
 export function windowsTaskDefinition({node,cli,config,sid}){
@@ -125,21 +128,29 @@ export async function removeWindowsUserService({stateFile=join(homedir(),'.savia
 function validate(options){for(const value of [options.node,options.cli,options.config])if(typeof value!=='string'||!isAbsolute(value)||/[\x00-\x1f\x7f]/.test(value))throw new Error('Las rutas del servicio deben ser absolutas y válidas.');}
 export function serviceDefinition(platform,options){
  validate(options);const args=[options.node,options.cli,'run','--config',options.config];
- if(platform==='darwin')return `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<!-- ${marker} -->\n<plist version="1.0"><dict>\n<key>Label</key><string>com.savia.runner</string>\n<key>ProgramArguments</key><array>${args.map(arg=>`<string>${xml(arg)}</string>`).join('')}</array>\n<key>RunAtLoad</key><true/>\n<key>StandardOutPath</key><string>/dev/null</string>\n<key>StandardErrorPath</key><string>/dev/null</string>\n</dict></plist>\n`;
+ if(platform==='darwin'){
+  const {profile,home=homedir()}=options;
+  const consoleProfile=profile==='console';
+  const environment=consoleProfile?'<key>EnvironmentVariables</key><dict><key>SAVIA_RUNNER_PROFILE</key><string>console</string></dict>\n':'';
+  const stdout=consoleProfile?join(consoleLogs(home),'runner.log'):'/dev/null';
+  const stderr=consoleProfile?join(consoleLogs(home),'runner-error.log'):'/dev/null';
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<!-- ${serviceMarker(profile)} -->\n<plist version="1.0"><dict>\n<key>Label</key><string>${macLabel(profile)}</string>\n<key>ProgramArguments</key><array>${args.map(arg=>`<string>${xml(arg)}</string>`).join('')}</array>\n<key>RunAtLoad</key><true/>\n${environment}<key>StandardOutPath</key><string>${xml(stdout)}</string>\n<key>StandardErrorPath</key><string>${xml(stderr)}</string>\n</dict></plist>\n`;
+ }
  if(platform==='linux')return `# ${marker}\n[Unit]\nDescription=Savia local runner\n[Service]\nType=simple\nExecStart=${args.map(unit).join(' ')}\nRestart=no\nStandardOutput=null\n[Install]\nWantedBy=default.target\n`;
  throw new Error('El inicio de sesión aún no está disponible en este sistema.');
 }
-function details({platform=process.platform,home=homedir(),uid=process.getuid?.(),node=process.execPath,cli,config,exec=execute}){
+function details({platform=process.platform,home=homedir(),uid=process.getuid?.(),node=process.execPath,cli,config,profile,exec=execute}){
  if(!isAbsolute(home))throw new Error('Directorio de usuario inválido.');
  if(platform==='darwin'&&!Number.isSafeInteger(uid))throw new Error('No se pudo identificar la sesión.');
- const file=platform==='darwin'?join(home,'Library','LaunchAgents','com.savia.runner.plist'):platform==='linux'?join(home,'.config','systemd','user','savia-runner.service'):null;
+ const file=platform==='darwin'?join(home,'Library','LaunchAgents',`${macLabel(profile)}.plist`):platform==='linux'?join(home,'.config','systemd','user','savia-runner.service'):null;
  if(!file)throw new Error('El inicio de sesión aún no está disponible en este sistema.');
- return {platform,file,uid,node,cli,config,exec};
+ return {platform,file,uid,node,cli,config,exec,home,profile};
 }
 export async function installUserService(options){
  if((options.platform??process.platform)==='win32')return installWindowsUserService(options);
  const d=details(options),definition=serviceDefinition(d.platform,d);let config;try{config=JSON.parse(await readFile(d.config,'utf8'));}catch{throw new Error('Conecta primero este equipo a Savia.');}
  if(!config?.server||!config?.runnerId||!config?.token)throw new Error('Conecta primero este equipo a Savia.');
+ if(d.platform==='darwin'&&d.profile==='console')await mkdir(consoleLogs(d.home),{recursive:true,mode:0o700});
  await mkdir(dirname(d.file),{recursive:true});try{await writeFile(d.file,definition,{flag:'wx',mode:0o600});}catch(error){if(error.code==='EEXIST')throw new Error('Ya existe un archivo de servicio; no se reemplazó.');throw error;}
  let enableAttempted=false;
  try{if(d.platform==='darwin')await d.exec('launchctl',['bootstrap',`gui/${d.uid}`,d.file]);else{await d.exec('systemctl',['--user','daemon-reload']);enableAttempted=true;await d.exec('systemctl',['--user','enable','--now','savia-runner.service']);}}
@@ -149,7 +160,7 @@ export async function installUserService(options){
 export async function removeUserService(options){
  if((options.platform??process.platform)==='win32')return removeWindowsUserService(options);
  const d=details(options);let text;try{const info=await lstat(d.file);if(!info.isFile())throw new Error('El archivo no es un servicio propio de Savia.');text=await readFile(d.file,'utf8');}catch(error){if(error.code==='ENOENT')throw new Error('No existe el servicio de Savia.');throw error;}
- if(!text.includes(marker))throw new Error('El archivo no es un servicio propio de Savia.');
+ if(!text.includes(serviceMarker(d.profile)))throw new Error('El archivo no es un servicio propio de Savia.');
  if(d.platform==='darwin')await d.exec('launchctl',['bootout',`gui/${d.uid}`,d.file]);else await d.exec('systemctl',['--user','disable','--now','savia-runner.service']);
  await unlink(d.file);if(d.platform==='linux')await d.exec('systemctl',['--user','daemon-reload']);return d.file;
 }
