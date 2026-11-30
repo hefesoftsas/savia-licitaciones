@@ -7,6 +7,8 @@ import { captureRequirementSources, sameRequirementSources } from './requirement
 import { templateValuesGuard } from './template-sources.js';
 import { outlineSnapshotCurrent, expandedOutlineGuard } from './outline-sources.js';
 import { planAssetFingerprint } from './plan-asset-sources.js';
+import { readProjectTenderCountry } from './projects.js';
+import { envelopeSourcesSql } from './spain-envelope-sources.js';
 
 const missing = () => Response.json({ error: 'not_found' }, { status: 404 });
 const bad = () => Response.json({ error: 'invalid_input' }, { status: 400 });
@@ -46,7 +48,7 @@ export async function runnerPlanContext(request, env, runner, jobId) {
   let input;
   try { input = await request.json(); } catch { return bad(); }
   if (typeof input?.lease !== 'string' || !/^[a-f0-9]{64}$/.test(input.lease)) return bad();
-  const job = await env.DB.prepare("SELECT j.project_id, j.payload_json, j.kind, j.export_format_json, p.title AS project_title FROM jobs j JOIN projects p ON p.id = j.project_id WHERE j.id = ? AND j.owner_id = ? AND j.runner_id = ? AND j.lease_hash = ? AND j.state = 'running' AND j.lease_expires_at > ? AND j.kind IN ('technical-plan.generate-section', 'technical-plan.generate-batch', 'technical-plan.export-word', 'technical-plan.generate-roots', 'technical-plan.expand-outline', 'technical-plan.extract-template', 'technical-plan.generate-facts')").bind(jobId, runner.ownerId, runner.id, await digest(input.lease), Date.now()).first();
+  const job = await env.DB.prepare("SELECT j.project_id, j.payload_json, j.kind, j.export_format_json, p.title AS project_title FROM jobs j JOIN projects p ON p.id = j.project_id WHERE j.id = ? AND j.owner_id = ? AND j.runner_id = ? AND j.lease_hash = ? AND j.state = 'running' AND j.lease_expires_at > ? AND j.kind IN ('technical-plan.generate-section', 'technical-plan.generate-batch', 'technical-plan.export-word', 'technical-plan.export-envelopes', 'technical-plan.generate-roots', 'technical-plan.expand-outline', 'technical-plan.extract-template', 'technical-plan.generate-facts')").bind(jobId, runner.ownerId, runner.id, await digest(input.lease), Date.now()).first();
   if (!job) return Response.json({ error: 'lease_conflict' }, { status: 409 });
   const payload = JSON.parse(job.payload_json), plan = await loadPlan(env, job.project_id,{metadataOnly:job.kind==='technical-plan.generate-batch'&&(payload.consistencyLedger===true||(payload.wordAdjustment===true&&payload.consistency!==true))});
   if (plan.version !== payload.planVersion) return conflict();
@@ -88,7 +90,7 @@ export async function runnerPlanContext(request, env, runner, jobId) {
     if (!roots.length) return conflict();
     return Response.json({ projectTitle: job.project_title, roots, version: plan.version });
   }
-  if (job.kind === 'technical-plan.export-word') {
+  if (job.kind === 'technical-plan.export-word' || job.kind === 'technical-plan.export-envelopes') {
     if (payload.assetFingerprint !== undefined && await planAssetFingerprint(env, job.project_id) !== payload.assetFingerprint) return conflict();
     if (payload.templateJobId) {
       const guard = templateValuesGuard(payload.templateSourceSnapshot, payload.templateFingerprint, job.project_id, runner.ownerId, payload.templateJobId, payload.templateRevision, (payload.templateValuesRevision ?? 0));
@@ -109,7 +111,18 @@ export async function runnerPlanContext(request, env, runner, jobId) {
       if(!preview||preview.fingerprint!==payload.draftBatchFingerprint)return conflict();
       outline=previewOutline(outline,preview.drafts);
     }
-    return Response.json({ projectTitle: job.project_title, outline, version: plan.version, assets, ...(job.export_format_json ? {exportFormat: JSON.parse(job.export_format_json)} : {}), hasTemplate: !!payload.templateJobId, ...(payload.templateJobId ? { templateValues: values ? JSON.parse(values.values_json) : {} } : {}) });
+    let envelopeContext;
+    if (job.kind === 'technical-plan.export-envelopes') {
+      if (!await env.DB.prepare(`SELECT 1 FROM jobs j WHERE j.id=? AND ${envelopeSourcesSql('j')}`).bind(jobId).first()) return conflict();
+      const [opportunity,economic] = await Promise.all([
+        env.DB.prepare(`SELECT json_extract(process_json,'$.reference') AS tenderReference,
+          json_extract(process_json,'$.entity') AS contractingAuthority FROM project_secop WHERE project_id=? AND owner_id=?`).bind(job.project_id,runner.ownerId).first(),
+        env.DB.prepare('SELECT version,draft_json FROM economic_offer_drafts WHERE project_id=?').bind(job.project_id).first(),
+      ]);
+      if ((economic?.version || 0) !== payload.economicOfferVersion) return conflict();
+      envelopeContext = { ...opportunity, economicOffer:economic ? JSON.parse(economic.draft_json) : null };
+    }
+    return Response.json({ projectTitle: job.project_title, outline, version: plan.version, assets, ...(job.export_format_json ? {exportFormat: JSON.parse(job.export_format_json)} : {}), hasTemplate: !!payload.templateJobId, ...(payload.templateJobId ? { templateValues: values ? JSON.parse(values.values_json) : {} } : {}), ...envelopeContext });
   }
   let globalFacts = [];
   if (payload.factsSnapshot) {
@@ -172,7 +185,10 @@ export async function technicalPlan(request, env, ownerId, projectId, nodeId, ac
   if (request.method !== 'GET' && request.headers.get('origin') !== new URL(env.BETTER_AUTH_URL).origin) return Response.json({ error: 'invalid_origin' }, { status: 403 });
   await ensurePlan(env, projectId);
   const before = await loadPlan(env, projectId);
-  if (!nodeId && !action && request.method === 'GET') return Response.json(publicPlan(before));
+  if (!nodeId && !action && request.method === 'GET') {
+    const project = await readProjectTenderCountry(env,ownerId,projectId);
+    return Response.json({ ...publicPlan(before), ...(project?.country==='ES' ? {spainEnvelopes:true} : {}) });
+  }
   let input;
   try { input = await request.json(); } catch { return bad(); }
   if (!Number.isSafeInteger(input?.version) || input.version < 0) return bad();

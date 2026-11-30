@@ -568,10 +568,11 @@ export function mapTedNoticeToProcess(notice, { language = 'es', now = new Date(
   const noticeType = firstString(notice['notice-type']).toLowerCase();
   const { status, statusCode } = deriveStatus(noticeType, deadline, cutoff, en);
 
+  const buyerIso3 = firstString(notice['buyer-country']).toUpperCase();
   const countryIso3 = (
     firstString(notice['place-of-performance-country-lot']) ||
     firstString(notice['place-of-performance-country-proc']) ||
-    firstString(notice['buyer-country']) ||
+    buyerIso3 ||
     'ESP'
   ).toUpperCase();
   const countryInfo = COUNTRY_BY_ISO3.get(countryIso3);
@@ -631,6 +632,7 @@ export function mapTedNoticeToProcess(notice, { language = 'es', now = new Date(
     ...(portalUrl ? { portalUrl } : {}),
     source: 'ted',
     country,
+    ...(buyerIso3 ? { buyerCountry: COUNTRY_BY_ISO3.get(buyerIso3)?.iso2 || buyerIso3 } : {}),
     documents: [
       {
         id: `TED-${pubNum}`,

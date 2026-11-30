@@ -130,6 +130,7 @@ export function WebAutopilotWorkspace({
   onUploadFiles,
   onRetryUploads,
   onRemoveFile,
+  onOpenDetailed,
   onOpenReviews,
   onOpenChat,
   onOpenRunners,
@@ -630,9 +631,11 @@ export function WebAutopilotWorkspace({
           <header className="web-autopilot-ready-head">
             <CheckCircle2 size={24} className="web-autopilot-ready-icon" aria-hidden="true" />
             <div>
-              <h2>{en ? 'Your Word draft is ready' : 'Tu borrador Word está listo'}</h2>
+              <h2>{preparation.envelopeId ? (en ? 'Envelopes A, B and C are ready' : 'Sobres A, B y C preparados') : (en ? 'Your Word draft is ready' : 'Tu borrador Word está listo')}</h2>
               <p>
-                {en
+                {preparation.envelopeId ? (en
+                  ? 'Check the tender specifications and the official forms. Review the technical proposal for prices and other data scored in envelope C.'
+                  : 'Verifica la distribución y los modelos oficiales en el PCAP. Revisa que la memoria técnica no revele precios ni otros datos que puntúan en el sobre C.') : en
                   ? `Review and polish "${projectTitle}", download the DOCX, or run compliance reviews before submission.`
                   : `Revisa y afina «${projectTitle}», descarga el DOCX o ejecuta las revisiones de cumplimiento antes de presentar.`}
               </p>
@@ -640,6 +643,17 @@ export function WebAutopilotWorkspace({
           </header>
 
           <div className="web-autopilot-ready-actions">
+            {preparation.envelopeId && (
+              <a className="web-autopilot-download-link" href={`/api/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(preparation.envelopeId)}/artifact`} download>
+                <Download size={15} aria-hidden="true" />
+                {en ? 'Download envelopes A, B and C' : 'Descargar sobres A, B y C'}
+              </a>
+            )}
+            {preparation.spainEnvelopes && !preparation.envelopeId && onOpenDetailed && (
+              <Button size="sm" variant="outline" onClick={() => onOpenDetailed('delivery')}>
+                {preparation.envelopeStale ? (en ? 'Update envelopes in Delivery' : 'Actualizar sobres en Entrega') : (en ? 'Generate envelopes in Delivery' : 'Generar sobres en Entrega')}
+              </Button>
+            )}
             {wordArtifactUrl && (
               <>
                 <WebWordDocument
@@ -658,7 +672,7 @@ export function WebAutopilotWorkspace({
                 />
                 <a className="web-autopilot-download-link" href={wordArtifactUrl} download>
                   <Download size={15} aria-hidden="true" />
-                  {preparation.economicId ? (en ? 'Download technical proposal' : 'Descargar memoria técnica') : (en ? 'Download DOCX' : 'Descargar DOCX')}
+                  {preparation.economicId || preparation.envelopeId ? (en ? 'Download technical proposal' : 'Descargar memoria técnica') : (en ? 'Download DOCX' : 'Descargar DOCX')}
                 </a>
               </>
             )}

@@ -60,7 +60,7 @@ export async function runnerPlanAsset(request, env, runner, jobId, assetId) {
  let input; try { input = await request.json(); } catch { return bad(); }
  if (typeof input?.lease !== 'string' || !/^[a-f0-9]{64}$/.test(input.lease)) return bad();
  const leaseHash = await digest(input.lease), now = Date.now();
- const job = await env.DB.prepare("SELECT j.project_id, j.payload_json, p.version FROM jobs j JOIN project_technical_plans p ON p.project_id = j.project_id WHERE j.id = ? AND j.owner_id = ? AND j.runner_id = ? AND j.lease_hash = ? AND j.state = 'running' AND j.lease_expires_at > ? AND j.kind = 'technical-plan.export-word'").bind(jobId, runner.ownerId, runner.id, leaseHash, now).first();
+ const job = await env.DB.prepare("SELECT j.project_id, j.payload_json, p.version FROM jobs j JOIN project_technical_plans p ON p.project_id = j.project_id WHERE j.id = ? AND j.owner_id = ? AND j.runner_id = ? AND j.lease_hash = ? AND j.state = 'running' AND j.lease_expires_at > ? AND j.kind IN ('technical-plan.export-word','technical-plan.export-envelopes')").bind(jobId, runner.ownerId, runner.id, leaseHash, now).first();
  if (!job) return Response.json({ error: 'lease_conflict' }, { status: 409 });
  const payload = JSON.parse(job.payload_json);
  if (typeof payload.assetFingerprint !== 'string' || job.version !== payload.planVersion || await planAssetFingerprint(env, job.project_id) !== payload.assetFingerprint) return conflict();
