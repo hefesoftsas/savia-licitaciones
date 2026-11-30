@@ -8,6 +8,8 @@ import {
   PLACSP_STATUS_DEFAULTS,
   PLACSP_TERRITORY_DEFAULTS,
   enrichPlacspPortalDocumentHits,
+  fetchSpanishPscpTerritories,
+  filterSpanishPlacspTerritories,
   searchPlacspPortalDocumentHits,
   searchPlacspPortalLicitaciones,
 } from './placsp-search.js';
@@ -547,13 +549,17 @@ export async function searchPlacspD1(env, params = {}, ownerId) {
 }
 
 async function getPlacspCategories(env, category) {
-  try { await syncPlacspFeed(env); } catch { /* return whatever is cached in D1 */ }
+  const sync = syncPlacspFeed(env).catch(() => {});
   const territory = category === 'department';
+  const pscpTerritories = territory
+    ? cached(env, 'placsp:pscp:spanish-territory-labels', 24 * 60 * 60 * 1000,
+      () => fetchSpanishPscpTerritories(placsp.createPlacspService().PSCP_SOCRATA_URL)).catch(() => ({data: []}))
+    : null;
+  await sync;
   const col = territory ? 'territory' : category === 'modality' ? 'modality' : 'status';
-  const spanishTerritories = territory ? "AND (id NOT LIKE 'ted:%' OR territory IN (SELECT value FROM json_each(?)))" : '';
-  const statement = env.DB.prepare(`SELECT DISTINCT ${col} AS val FROM placsp_tenders WHERE ${col} <> '' ${spanishTerritories} ORDER BY val LIMIT 500`);
-  const rows = await (territory ? statement.bind(JSON.stringify(PLACSP_TERRITORY_DEFAULTS)) : statement).all();
-  const values = (rows.results || []).map(r => r.val);
+  const rows = await env.DB.prepare(`SELECT DISTINCT ${col} AS val FROM placsp_tenders WHERE ${col} <> '' ORDER BY val ${territory ? '' : 'LIMIT 500'}`).all();
+  const labels = (rows.results || []).map(r => r.val);
+  const values = pscpTerritories ? filterSpanishPlacspTerritories(labels, (await pscpTerritories).data).slice(0, 500) : labels;
   if (values.length) return { success: true, data: values, message: 'ok' };
   const defaults = category === 'department'
     ? PLACSP_TERRITORY_DEFAULTS
@@ -675,7 +681,7 @@ export async function secopCategories(request, env) {
   const url = new URL(request.url), dataset = url.searchParams.get('dataset'), category = url.searchParams.get('category');
   if (!sources.includes(dataset) || !categoryNames.includes(category)) return Response.json({error:'invalid_category'},{status:400});
   if (dataset === 'placsp') {
-    const key = category === 'department' ? 'category:placsp:spanish-territories' : `category:placsp:${category}`;
+    const key = category === 'department' ? 'category:placsp:verified-spanish-territories' : `category:placsp:${category}`;
     const result = await cached(env, key, 30*60*1000, () => getPlacspCategories(env, category));
     return Response.json(result, { status: result.success ? 200 : 502 });
   }

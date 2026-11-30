@@ -217,6 +217,13 @@ test('web-api sincroniza PLACSP en D1, busca por CPV/territorio e importa pliego
       }
       if (url.hostname === 'analisi.transparenciacatalunya.cat') {
         const where = url.searchParams.get('$where') || '';
+        if (url.searchParams.get('$group') === 'lloc_execucio,codi_nuts') {
+          return Response.json([
+            {lloc_execucio:'Terrassa',codi_nuts:'ES511'},
+            {lloc_execucio:'Estats Units, els',codi_nuts:'US'},
+            {lloc_execucio:'Praha',codi_nuts:'CZ010'},
+          ]);
+        }
         if (where === "id_intern='a772d77f-07cd-4827-8745-919be611b2e0'") {
           return Response.json([{url_json_licitacio:{url:'https://contractaciopublica.cat/qa-terrassa.json'}}]);
         }
@@ -458,11 +465,21 @@ test('web-api sincroniza PLACSP en D1, busca por CPV/territorio e importa pliego
     assert.equal(tender.source, 'placsp');
     assert.equal(tender.currency, 'EUR');
 
-    await db.prepare('INSERT INTO placsp_tenders (id,title,territory,synced_at) VALUES (?,?,?,?)')
-      .bind('ted:foreign-territory','Anuncio histórico de TED','Francia',Date.now()).run();
+    const territoryFixtures = [
+      ['ted:foreign-territory', 'Francia'],
+      ['pscp:foreign-us', 'Estats Units, els'],
+      ['pscp:foreign-cz', 'Praha'],
+      ['portal:foreign-territory', 'Lisboa'],
+      ['pscp:domestic-territory', 'Terrassa'],
+      ['portal:domestic-province', 'Sevilla'],
+    ];
+    await db.batch(territoryFixtures.map(([id, territory]) =>
+      db.prepare('INSERT INTO placsp_tenders (id,title,territory,synced_at) VALUES (?,?,?,?)')
+        .bind(id,'Anuncio de prueba',territory,Date.now())));
     const catRes = await req('/api/secop/categories?dataset=placsp&category=department', { headers: { cookie } });
     assert.equal(catRes.status, 200);
-    assert.deepEqual((await catRes.json()).data, ['Comunidad de Madrid']);
+    assert.deepEqual((await catRes.json()).data, ['Comunidad de Madrid', 'Sevilla', 'Terrassa']);
+    await db.batch(territoryFixtures.map(([id]) => db.prepare('DELETE FROM placsp_tenders WHERE id = ?').bind(id)));
 
     const detailRes = await req(`/api/secop/detail?source=placsp&id=${encodeURIComponent(tender.id)}`, { headers: { cookie } });
     assert.equal(detailRes.status, 200);
