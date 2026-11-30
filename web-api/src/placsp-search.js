@@ -70,7 +70,7 @@ export const PLACSP_TERRITORY_DEFAULTS = [
   'Melilla',
 ];
 
-// INE provinces plus names used for Spanish islands and territories by the procurement portals.
+// INE provinces and Spanish NUTS labels from PLACSP's CODICE catalog, including local spellings.
 const SPANISH_TERRITORY_LABELS = new Set([
   ...PLACSP_TERRITORY_DEFAULTS,
   'España', 'Espanya', 'A Coruña', 'Coruña, A', 'Albacete', 'Alicante/Alacant', 'Almería',
@@ -80,9 +80,11 @@ const SPANISH_TERRITORY_LABELS = new Set([
   'Lugo', 'Madrid', 'Málaga', 'Murcia', 'Ourense', 'Palencia', 'Pontevedra', 'Salamanca',
   'Santa Cruz de Tenerife', 'Segovia', 'Sevilla', 'Soria', 'Tarragona', 'Teruel', 'Toledo',
   'Valencia/València', 'Valladolid', 'Zamora', 'Zaragoza',
-  'Catalunya', 'Castilla-LaMancha', 'Principado de Asturias', 'Euskadi', 'Islas Baleares',
+  'Catalunya', 'Castilla-LaMancha', 'Principado de Asturias', 'Comunidad Foral de Navarra',
+  'Ciudad de Ceuta', 'Ciudad de Melilla', 'Noroeste', 'Noreste', 'Centro (ES)', 'Este', 'Sur',
+  'Euskadi', 'Islas Baleares',
   'Fuerteventura', 'Gran Canaria', 'Lanzarote', 'Tenerife', 'La Palma', 'La Gomera', 'El Hierro',
-  'Mallorca', 'Menorca', 'Ibiza', 'Eivissa', 'Formentera',
+  'Mallorca', 'Menorca', 'Ibiza', 'Eivissa', 'Formentera', 'Eivissa y Formentera',
 ].flatMap(label => [foldLabel(label), ...label.split('/').map(foldLabel)]));
 
 export async function fetchSpanishPscpTerritories(endpoint) {

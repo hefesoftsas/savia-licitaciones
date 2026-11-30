@@ -120,6 +120,7 @@ test('web-api sincroniza PLACSP en D1, busca por CPV/territorio e importa pliego
     ];
     let useLicit = false;
     let atomRequests = 0;
+    let pscpTerritoriesAvailable = false;
     const duplicatePscpUrl = 'https://contractaciopublica.cat/ca/detall-publicacio/test/123';
     const licitRows = [
       ['22706.26.021', 'Defensa contra inundaciones del arroyo de Letur', '2099-11-30'],
@@ -218,6 +219,7 @@ test('web-api sincroniza PLACSP en D1, busca por CPV/territorio e importa pliego
       if (url.hostname === 'analisi.transparenciacatalunya.cat') {
         const where = url.searchParams.get('$where') || '';
         if (url.searchParams.get('$group') === 'lloc_execucio,codi_nuts') {
+          if (!pscpTerritoriesAvailable) return new Response(null, {status:503});
           return Response.json([
             {lloc_execucio:'Terrassa',codi_nuts:'ES511'},
             {lloc_execucio:'Estats Units, els',codi_nuts:'US'},
@@ -472,13 +474,20 @@ test('web-api sincroniza PLACSP en D1, busca por CPV/territorio e importa pliego
       ['portal:foreign-territory', 'Lisboa'],
       ['pscp:domestic-territory', 'Terrassa'],
       ['portal:domestic-province', 'Sevilla'],
+      ['portal:domestic-community', 'Comunidad Foral de Navarra'],
+      ['portal:domestic-islands', 'Eivissa y Formentera'],
     ];
     await db.batch(territoryFixtures.map(([id, territory]) =>
       db.prepare('INSERT INTO placsp_tenders (id,title,territory,synced_at) VALUES (?,?,?,?)')
         .bind(id,'Anuncio de prueba',territory,Date.now())));
-    const catRes = await req('/api/secop/categories?dataset=placsp&category=department', { headers: { cookie } });
+    const categories = () => req('/api/secop/categories?dataset=placsp&category=department', { headers: { cookie } });
+    const fallbackCategories = await categories();
+    assert.equal(fallbackCategories.status, 200);
+    assert.deepEqual((await fallbackCategories.json()).data, ['Comunidad Foral de Navarra', 'Comunidad de Madrid', 'Eivissa y Formentera', 'Sevilla']);
+    pscpTerritoriesAvailable = true;
+    const catRes = await categories();
     assert.equal(catRes.status, 200);
-    assert.deepEqual((await catRes.json()).data, ['Comunidad de Madrid', 'Sevilla', 'Terrassa']);
+    assert.deepEqual((await catRes.json()).data, ['Comunidad Foral de Navarra', 'Comunidad de Madrid', 'Eivissa y Formentera', 'Sevilla', 'Terrassa']);
     await db.batch(territoryFixtures.map(([id]) => db.prepare('DELETE FROM placsp_tenders WHERE id = ?').bind(id)));
 
     const detailRes = await req(`/api/secop/detail?source=placsp&id=${encodeURIComponent(tender.id)}`, { headers: { cookie } });

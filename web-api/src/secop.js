@@ -548,25 +548,25 @@ export async function searchPlacspD1(env, params = {}, ownerId) {
   };
 }
 
+async function getPlacspTerritories(env) {
+  const [catalog] = await Promise.all([
+    cached(env, 'placsp:pscp:spanish-territory-labels', 24 * 60 * 60 * 1000,
+      () => fetchSpanishPscpTerritories(placsp.createPlacspService().PSCP_SOCRATA_URL)).catch(() => ({success: false, data: []})),
+    syncPlacspFeed(env).catch(() => {}),
+  ]);
+  const {results} = await env.DB.prepare("SELECT DISTINCT territory FROM placsp_tenders WHERE territory <> '' ORDER BY territory").all();
+  const values = filterSpanishPlacspTerritories((results || []).map(row => row.territory), catalog.data).slice(0, 500);
+  // A temporary catalog error should not cache the smaller fallback list.
+  return {success: catalog.success, data: values.length ? values : PLACSP_TERRITORY_DEFAULTS};
+}
+
 async function getPlacspCategories(env, category) {
-  const sync = syncPlacspFeed(env).catch(() => {});
-  const territory = category === 'department';
-  const pscpTerritories = territory
-    ? cached(env, 'placsp:pscp:spanish-territory-labels', 24 * 60 * 60 * 1000,
-      () => fetchSpanishPscpTerritories(placsp.createPlacspService().PSCP_SOCRATA_URL)).catch(() => ({data: []}))
-    : null;
-  await sync;
-  const col = territory ? 'territory' : category === 'modality' ? 'modality' : 'status';
-  const rows = await env.DB.prepare(`SELECT DISTINCT ${col} AS val FROM placsp_tenders WHERE ${col} <> '' ORDER BY val ${territory ? '' : 'LIMIT 500'}`).all();
-  const labels = (rows.results || []).map(r => r.val);
-  const values = pscpTerritories ? filterSpanishPlacspTerritories(labels, (await pscpTerritories).data).slice(0, 500) : labels;
-  if (values.length) return { success: true, data: values, message: 'ok' };
-  const defaults = category === 'department'
-    ? PLACSP_TERRITORY_DEFAULTS
-    : category === 'modality'
-      ? PLACSP_MODALITY_DEFAULTS
-      : PLACSP_STATUS_DEFAULTS;
-  return { success: true, data: defaults, message: 'ok' };
+  await syncPlacspFeed(env).catch(() => {});
+  const col = category === 'modality' ? 'modality' : 'status';
+  const rows = await env.DB.prepare(`SELECT DISTINCT ${col} AS val FROM placsp_tenders WHERE ${col} <> '' ORDER BY val LIMIT 500`).all();
+  const values = (rows.results || []).map(r => r.val);
+  const defaults = category === 'modality' ? PLACSP_MODALITY_DEFAULTS : PLACSP_STATUS_DEFAULTS;
+  return { success: true, data: values.length ? values : defaults, message: 'ok' };
 }
 
 export async function getPlacspDetail(env, id, {fresh = false} = {}) {
@@ -681,8 +681,11 @@ export async function secopCategories(request, env) {
   const url = new URL(request.url), dataset = url.searchParams.get('dataset'), category = url.searchParams.get('category');
   if (!sources.includes(dataset) || !categoryNames.includes(category)) return Response.json({error:'invalid_category'},{status:400});
   if (dataset === 'placsp') {
-    const key = category === 'department' ? 'category:placsp:verified-spanish-territories' : `category:placsp:${category}`;
-    const result = await cached(env, key, 30*60*1000, () => getPlacspCategories(env, category));
+    if (category === 'department') {
+      const {data} = await cached(env, 'category:placsp:verified-spanish-territories', 30*60*1000, () => getPlacspTerritories(env));
+      return Response.json({success: true, data, message: 'ok'});
+    }
+    const result = await cached(env, `category:placsp:${category}`, 30*60*1000, () => getPlacspCategories(env, category));
     return Response.json(result, { status: result.success ? 200 : 502 });
   }
   if (dataset === 'ted') {
