@@ -102,7 +102,6 @@
 .markdown-viewer pre, .restricted-html-document pre { background: var(--overlay-ink); color: var(--inverse-foreground); }
 .markdown-viewer pre code, .restricted-html-document pre code { color: var(--inverse-foreground); }
 .export-format-preview { --savia-text: #172033; --savia-text-soft: #526176; --card: #fff; --foreground: #172033; color: #172033; background: #fff; }
-.changelog-content pre code, .remote-notice-content pre code, .remote-notice-preview-close { color: var(--inverse-foreground); }
 .token-stats-page { color: var(--foreground); }
 .token-stats-shell { background: var(--card); color: var(--foreground); border-color: var(--savia-border); box-shadow: var(--savia-shadow); }
 .token-stats-shell :is(span, small, dt) { color: var(--muted-foreground); }

@@ -306,19 +306,6 @@
   position: relative;
 }
 
-/* Unread changelog dot; also appears at the icon's top-right when the sidebar is collapsed. */
-.sidebar-unread-dot {
-  position: absolute;
-  top: -3px;
-  right: -3px;
-  width: 8px;
-  height: 8px;
-  background: var(--savia-danger);
-  border: 2px solid var(--savia-border);
-  border-radius: var(--savia-radius-pill);
-  box-sizing: content-box;
-}
-
 .sidebar.is-collapsed .sidebar-footer-shortcuts {
   grid-template-columns: 1fr;
 }

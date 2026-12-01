@@ -450,7 +450,6 @@
 }
 
 .markdown-fullscreen-frame > .markdown-viewer,
-.markdown-fullscreen-frame > .remote-notice-content,
 .markdown-fullscreen-frame > .resource-detail-markdown {
   min-height: 0;
 }
@@ -551,7 +550,6 @@
 }
 
 .markdown-fullscreen-content > .markdown-viewer,
-.markdown-fullscreen-content > .remote-notice-content,
 .markdown-fullscreen-content > .resource-detail-markdown {
   width: min(1120px, 100%);
   height: 100%;
