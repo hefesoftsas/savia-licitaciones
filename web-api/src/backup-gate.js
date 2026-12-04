@@ -1,3 +1,5 @@
+import { guardBackupStorage } from './backup-storage.js';
+
 // The gate deliberately keeps abandoned leases: an interrupted request must
 // prevent a backup rather than let an operator mistake it for a drained one.
 export class BackupGate {
@@ -32,24 +34,80 @@ export class BackupGate {
   }
 }
 
-export async function withBackupGate(request,env,handler){
-  const path=new URL(request.url).pathname;
-  const control=path.startsWith('/api/_backup/');
-  const enabled=env.BACKUP_GATE_ENABLED==='true';
-  if(control&&(!env.BACKUP_CONTROL_TOKEN||request.headers.get('authorization')!==`Bearer ${env.BACKUP_CONTROL_TOKEN}`))return new Response(null,{status:401});
-  if(!enabled)return control?new Response(null,{status:503}):handler();
-  if(!env.BACKUP_GATE)return new Response(null,{status:503});
-  const stub=env.BACKUP_GATE.get(env.BACKUP_GATE.idFromName('account'));
-  const call=(action,body)=>stub.fetch(`https://backup-gate.invalid/${action}`,{method:'POST',body:JSON.stringify(body)});
-  if(control){
-    if(request.method!=='POST')return new Response(null,{status:405});
-    const action=path.slice('/api/_backup/'.length);
-    if(!['lock','status','unlock'].includes(action))return new Response(null,{status:404});
-    let data;try{data=await request.json();}catch{return new Response(null,{status:400});}
-    return call(action,data);
+function gateCall(env) {
+  if (!env.BACKUP_GATE) return null;
+  const stub = env.BACKUP_GATE.get(env.BACKUP_GATE.idFromName('account'));
+  return (action, body) => stub.fetch(`https://backup-gate.invalid/${action}`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+function maintenance() {
+  return Response.json({ error: 'maintenance' }, {
+    status: 503,
+    headers: { 'retry-after': '30', 'cache-control': 'no-store' },
+  });
+}
+
+export async function withBackupGate(request, env, handler) {
+  const path = new URL(request.url).pathname;
+  if (path.startsWith('/api/_backup/')) {
+    if (!env.BACKUP_CONTROL_TOKEN || request.headers.get('authorization') !== `Bearer ${env.BACKUP_CONTROL_TOKEN}`) {
+      return new Response(null, { status: 401 });
+    }
+    const call = env.BACKUP_GATE_ENABLED === 'true' && gateCall(env);
+    if (!call) return new Response(null, { status: 503 });
+    if (request.method !== 'POST') return new Response(null, { status: 405 });
+    const action = path.slice('/api/_backup/'.length);
+    if (!['lock', 'status', 'unlock'].includes(action)) return new Response(null, { status: 404 });
+    let data;
+    try { data = await request.json(); } catch { return new Response(null, { status: 400 }); }
+    return call(action, data);
   }
-  const id=crypto.randomUUID();
-  const acquired=await call('acquire',{id});
-  if(!acquired.ok)return Response.json({error:'maintenance'},{status:503,headers:{'retry-after':'30'}});
-  try{return await handler();}finally{await call('release',{id});}
+  if (env.BACKUP_GATE_ENABLED !== 'true') return handler(env);
+
+  let lease;
+  let release;
+  let denied = false;
+  let closed = false;
+  const pending = new Set();
+
+  async function acquire() {
+    try {
+      const call = gateCall(env);
+      const id = crypto.randomUUID();
+      if (call && (await call('acquire', { id })).ok) {
+        release = () => call('release', { id });
+      }
+    } finally {
+      denied = !release;
+    }
+  }
+
+  function write(operation) {
+    if (closed) return Promise.reject(new Error('Backup write scope has closed'));
+    lease ??= acquire();
+    const writing = lease.then(() => {
+      if (!release) throw new Error('Backup gate denied the write');
+      return operation();
+    });
+    pending.add(writing);
+    const settled = () => pending.delete(writing);
+    writing.then(settled, settled);
+    return writing;
+  }
+
+  let response;
+  try {
+    response = await handler(guardBackupStorage(env, write));
+  } catch (error) {
+    if (!denied) throw error;
+  } finally {
+    closed = true;
+    // A rejected Promise.all can leave other writes from the handler running.
+    await Promise.allSettled(pending);
+    if (release) await release();
+  }
+  return denied ? maintenance() : response;
 }

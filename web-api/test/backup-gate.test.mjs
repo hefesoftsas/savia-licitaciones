@@ -1,33 +1,136 @@
-import {test} from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import {BackupGate, withBackupGate} from '../src/backup-gate.js';
+import { BackupGate, withBackupGate } from '../src/backup-gate.js';
 
-function gateFixture(){
-  const data=new Map(); let serial=Promise.resolve();
-  const storage={async get(k){return structuredClone(data.get(k));},async put(k,v){data.set(k,structuredClone(v));}};
-  const state={storage,blockConcurrencyWhile(fn){const next=serial.then(fn);serial=next.catch(()=>{});return next;}};
-  const gate=new BackupGate(state), stub={fetch:(input,init)=>gate.fetch(new Request(input,init))};
-  return {stub,env:{BACKUP_GATE_ENABLED:'true',BACKUP_GATE:{idFromName:()=>1,get:()=>stub},BACKUP_CONTROL_TOKEN:'control-token'}};
+function gateFixture() {
+  const data = new Map();
+  let serial = Promise.resolve();
+  const state = {
+    storage: {
+      async get(key) { return structuredClone(data.get(key)); },
+      async put(key, value) { data.set(key, structuredClone(value)); },
+    },
+    blockConcurrencyWhile(fn) {
+      const next = serial.then(fn);
+      serial = next.catch(() => {});
+      return next;
+    },
+  };
+  const gate = new BackupGate(state);
+  const calls = [];
+  const stub = { fetch(input, init) {
+    calls.push(new URL(input).pathname);
+    return gate.fetch(new Request(input, init));
+  } };
+  const env = {
+    BACKUP_GATE_ENABLED: 'true',
+    BACKUP_GATE: { idFromName: () => 1, get: () => stub },
+    BACKUP_CONTROL_TOKEN: 'control-token',
+  };
+  return { env, calls };
 }
-async function control(env,action,nonce){return withBackupGate(new Request('https://example.test/api/_backup/'+action,{method:'POST',headers:{authorization:'Bearer control-token','content-type':'application/json'},body:JSON.stringify({nonce})}),env,()=>{throw Error('must not route');});}
-test('maintenance blocks all API requests and waits for existing requests to finish',async()=>{
-  const {env}=gateFixture(); let finish; const waiting=new Promise(resolve=>{finish=resolve;});let started;const startedPromise=new Promise(resolve=>{started=resolve;});
-  const active=withBackupGate(new Request('https://example.test/api/example'),env,async()=>{started();await waiting;return new Response('ok');});await startedPromise;
-  assert.equal((await control(env,'lock','a')).status,200);
-  let status=await(await control(env,'status','a')).json();assert.equal(status.active,1);
-  assert.equal(status.owned,true);assert.equal((await(await control(env,'status','other')).json()).owned,false);
-  assert.equal((await withBackupGate(new Request('https://example.test/api/example'),env,()=>new Response('bad'))).status,503);
-  assert.equal((await control(env,'unlock','wrong')).status,409);
-  finish();assert.equal((await active).status,200);
-  status=await(await control(env,'status','a')).json();assert.equal(status.active,0);
-  assert.equal((await control(env,'unlock','a')).status,200);
-  assert.equal((await withBackupGate(new Request('https://example.test/api/example'),env,()=>new Response('ok'))).status,200);
+
+function control(env, action, nonce) {
+  return withBackupGate(new Request('https://example.test/api/_backup/' + action, {
+    method: 'POST',
+    headers: { authorization: 'Bearer control-token', 'content-type': 'application/json' },
+    body: JSON.stringify({ nonce }),
+  }), env, () => { throw new Error('must not route'); });
+}
+
+const request = new Request('https://example.test/api/example');
+
+function fakeDatabase(query) {
+  return {
+    prepare(sql) {
+      return {
+        sql,
+        bind() { return this; },
+        first() { return query(sql); },
+        all() { return query(sql); },
+        raw() { return query(sql); },
+        run() { return query(sql); },
+      };
+    },
+    batch(statements) { return Promise.all(statements.map(stmt => query(stmt.sql))); },
+  };
+}
+
+test('D1 and R2 reads make no gate calls even during backup', async () => {
+  const { env, calls } = gateFixture();
+  env.DB = fakeDatabase(async () => [{ ok: true }]);
+  env.FILES = { get: async () => 'file' };
+  await control(env, 'lock', 'a');
+  const result = await withBackupGate(request, env, async ({ DB, FILES }) => {
+    assert.deepEqual(await DB.prepare('SELECT ?;').bind(1).first(), [{ ok: true }]);
+    assert.deepEqual(await DB.batch([DB.prepare('select 1')]), [[{ ok: true }]]);
+    assert.equal(await FILES.get('file'), 'file');
+    return new Response('ok');
+  });
+  assert.equal(result.status, 200);
+  assert.deepEqual(calls, ['/lock']);
+  assert.equal((await control(env, 'unlock', 'wrong')).status, 409);
+  assert.equal((await control(env, 'unlock', 'a')).status, 200);
 });
-test('fails closed if enabled without gate or if control authentication fails',async()=>{
-  assert.equal((await withBackupGate(new Request('https://example.test/api/me'),{BACKUP_GATE_ENABLED:'true'},()=>new Response('bad'))).status,503);
-  const {env}=gateFixture();assert.equal((await withBackupGate(new Request('https://example.test/api/_backup/status',{method:'POST'}),env,()=>new Response('bad'))).status,401);
+
+test('one lease covers D1 and R2 mutations until the request finishes', async () => {
+  const { env, calls } = gateFixture();
+  const events = [];
+  env.DB = fakeDatabase(async sql => { events.push(sql); });
+  env.FILES = {
+    async put() { events.push('put'); },
+    resumeMultipartUpload() {
+      return { async complete() { events.push('complete'); } };
+    },
+  };
+  const result = await withBackupGate(request, env, async ({ DB, FILES }) => {
+    await Promise.all([
+      DB.prepare('UPDATE items SET x=1 RETURNING x').first(),
+      FILES.put('file', 'content'),
+    ]);
+    await DB.batch([DB.prepare('SELECT x FROM items'), DB.prepare('DELETE FROM items')]);
+    await FILES.resumeMultipartUpload('file', 'upload-id').complete([]);
+    return new Response('ok');
+  });
+  assert.equal(result.status, 200);
+  assert.equal(events.length, 5);
+  assert.deepEqual(calls, ['/acquire', '/release']);
 });
-test('failed handlers release their request lease',async()=>{
-  const {env}=gateFixture();await assert.rejects(withBackupGate(new Request('https://example.test/api/x'),env,()=>{throw Error('failure');}));
-  await control(env,'lock','b');assert.equal((await(await control(env,'status','b')).json()).active,0);
+
+test('backup rejects new mutations and waits for a write still in flight after the handler fails', async () => {
+  const { env, calls } = gateFixture();
+  const { promise: waiting, resolve: finish } = Promise.withResolvers();
+  const { promise: started, resolve: start } = Promise.withResolvers();
+  env.DB = fakeDatabase(async () => { start(); await waiting; });
+  env.FILES = { async delete() { assert.fail('locked writes must not reach R2'); } };
+
+  const active = withBackupGate(request, env, async ({ DB }) => {
+    await Promise.all([DB.prepare('DELETE FROM items').run(), Promise.reject(new Error('failed'))]);
+  });
+  const rejected = assert.rejects(active, /failed/);
+  await started;
+  assert.equal((await (await control(env, 'lock', 'a')).json()).active, 1);
+  const blocked = await withBackupGate(request, env, async ({ FILES }) => {
+    try { await FILES.delete('file'); } catch { return new Response('handled'); }
+  });
+  assert.equal(blocked.status, 503);
+  assert.equal(blocked.headers.get('retry-after'), '30');
+  assert.equal(calls.includes('/release'), false);
+  finish();
+  await rejected;
+  assert.deepEqual(await (await control(env, 'status', 'a')).json(), { locked: true, owned: true, active: 0 });
+  assert.equal((await control(env, 'unlock', 'a')).status, 200);
+});
+
+test('writes and control fail closed when enabled without a gate', async () => {
+  const { env } = gateFixture();
+  delete env.BACKUP_GATE;
+  env.DB = fakeDatabase(async () => { assert.fail('write must not reach D1'); });
+  assert.equal((await control(env, 'lock', 'a')).status, 503);
+  const result = await withBackupGate(request, env, async ({ DB }) => {
+    await DB.prepare('INSERT INTO items VALUES (1)').all();
+    return new Response('ok');
+  });
+  assert.equal(result.status, 503);
+  assert.equal((await withBackupGate(new Request('https://example.test/api/_backup/status', { method: 'POST' }), env, () => new Response('bad'))).status, 401);
 });

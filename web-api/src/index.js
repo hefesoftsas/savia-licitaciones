@@ -1030,9 +1030,7 @@ const apiWorker = {
 export default {
   async fetch(request,env){
     try {
-      const response = new URL(request.url).pathname.startsWith('/api/')
-        ? await withBackupGate(request,env,()=>apiWorker.fetch(request,env))
-        : await apiWorker.fetch(request,env);
+      const response = await withBackupGate(request, env, guardedEnv => apiWorker.fetch(request, guardedEnv));
       return withSecurityHeaders(response);
     } catch {
       return withSecurityHeaders(privateResponse(Response.json({ error: 'internal_error' }, { status: 500 })));

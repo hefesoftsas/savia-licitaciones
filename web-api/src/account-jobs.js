@@ -4,7 +4,12 @@ const bad = () => Response.json({ error: 'invalid_job' }, { status: 400 });
 const conflict = () => Response.json({ error: 'lease_conflict' }, { status: 409 });
 export function accountView(row) { return { id: row.id, projectId: null, ...(row.project_id && row.kind.startsWith('feasibility.') ? { feasibilityProjectId: row.project_id } : {}), kind: row.kind, credentialId: row.credential_id, payload: JSON.parse(row.payload_json), state: row.state, progress: row.state === 'running' ? row.progress ?? null : null, result: row.result_json === null ? null : JSON.parse(row.result_json), createdAt: row.created_at, updatedAt: row.updated_at }; }
 export async function expireAccountJobs(env, ownerId) {
-  await env.DB.prepare("UPDATE account_jobs SET state = 'interrupted', updated_at = ? WHERE owner_id = ? AND state = 'running' AND lease_expires_at <= ?").bind(new Date().toISOString(), ownerId, Date.now()).run();
+  const now = Date.now();
+  const expired = "owner_id = ? AND state = 'running' AND lease_expires_at <= ?";
+  if (await env.DB.prepare(`SELECT 1 FROM account_jobs WHERE ${expired} LIMIT 1`).bind(ownerId, now).first()) {
+    await env.DB.prepare(`UPDATE account_jobs SET state = 'interrupted', updated_at = ? WHERE ${expired}`)
+      .bind(new Date(now).toISOString(), ownerId, now).run();
+  }
 }
 export async function userAccountJobs(request, env, ownerId, session = null) {
   const match = /^\/api\/rup\/analyses(?:\/([^/]+)\/cancel)?$/.exec(new URL(request.url).pathname);

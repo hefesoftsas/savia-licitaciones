@@ -1,3 +1,5 @@
+const runnerPresenceIntervalMs = 60_000;
+
 function secret() {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
   return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
@@ -32,7 +34,7 @@ export async function handleRunnerAgent(request, env) {
     const row = await authenticateRunner(request, env);
     if(!row)return Response.json({ error: 'unauthorized' }, { status: 401 });
     let input={};try{input=await request.json();}catch{}
-    if(input?.supportsConcurrency===true)await env.DB.prepare('UPDATE runners SET supports_concurrency=1 WHERE id=? AND owner_id=?').bind(row.id,row.ownerId).run();
+    if(input?.supportsConcurrency===true && row.supportsConcurrency!==1)await env.DB.prepare('UPDATE runners SET supports_concurrency=1 WHERE id=? AND owner_id=?').bind(row.id,row.ownerId).run();
     const settings=await env.DB.prepare('SELECT max_agents AS maxAgents FROM runners WHERE id=? AND owner_id=?').bind(row.id,row.ownerId).first();
     return Response.json({ok:true,maxAgents:settings?.maxAgents??1});
   }
@@ -92,6 +94,17 @@ export async function handleRunnerUser(request, env, userId) {
 export async function authenticateRunner(request, env) {
   const match = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.get('authorization') || '');
   if (!match) return null;
-  return env.DB.prepare(`UPDATE runners SET last_seen_at = ? WHERE token_hash = ? AND revoked_at IS NULL AND execution_mode = 'local' AND (? = 0 OR EXISTS (SELECT 1 FROM "user" WHERE "user".id = runners.owner_id AND "user".emailVerified = 1)) RETURNING id, owner_id AS ownerId`)
-    .bind(new Date().toISOString(), await digest(match[1]), env.AUTH_REQUIRE_VERIFIED_EMAIL === 'true' ? 1 : 0).first();
+  const hash = await digest(match[1]);
+  const verified = env.AUTH_REQUIRE_VERIFIED_EMAIL === 'true' ? 1 : 0;
+  const eligible = `token_hash = ? AND revoked_at IS NULL AND execution_mode = 'local'
+    AND (? = 0 OR EXISTS (SELECT 1 FROM "user" WHERE "user".id = runners.owner_id AND "user".emailVerified = 1))`;
+  const fields = 'id, owner_id AS ownerId, supports_concurrency AS supportsConcurrency';
+  const now = Date.now();
+  const row = await env.DB.prepare(`SELECT ${fields}, last_seen_at AS lastSeenAt FROM runners WHERE ${eligible}`)
+    .bind(hash, verified).first();
+  if (!row) return null;
+  const { lastSeenAt, ...runner } = row;
+  if (Date.parse(lastSeenAt) > now - runnerPresenceIntervalMs) return runner;
+  return env.DB.prepare(`UPDATE runners SET last_seen_at = ? WHERE ${eligible} RETURNING ${fields}`)
+    .bind(new Date(now).toISOString(), hash, verified).first();
 }
