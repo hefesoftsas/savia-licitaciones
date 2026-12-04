@@ -37,8 +37,12 @@ function view(row) {
     ...(['technical-plan.export-word', 'technical-plan.export-envelopes', 'technical-plan.extract-template', 'duplicate-check.analyze', 'rejection-check.analyze', 'blind-check.inspect', 'blind-check.fix', 'blind-check.fix-report', 'blind-check.fix-ai', 'bid-evaluation.analyze', 'proposal-review.apply-suggestions'].includes(row.kind) ? { wordRevision: row.edit_revision || 0, artifactState: !row.artifact_id ? 'none' : !row.artifact_deleted_at ? 'stored' : row.artifact_storage_deleted_at ? 'deleted' : 'deletion_pending' } : {}) };
 }
 async function expire(env, ownerId) {
-  await env.DB.prepare("UPDATE jobs SET state = 'interrupted', updated_at = ? WHERE owner_id = ? AND state = 'running' AND lease_expires_at <= ?")
-    .bind(new Date().toISOString(), ownerId, Date.now()).run();
+  const now = Date.now();
+  const expired = "owner_id = ? AND state = 'running' AND lease_expires_at <= ?";
+  if (await env.DB.prepare(`SELECT 1 FROM jobs WHERE ${expired} LIMIT 1`).bind(ownerId, now).first()) {
+    await env.DB.prepare(`UPDATE jobs SET state = 'interrupted', updated_at = ? WHERE ${expired}`)
+      .bind(new Date(now).toISOString(), ownerId, now).run();
+  }
 }
 async function json(request) {
   try { return await request.json(); } catch { return null; }
@@ -507,31 +511,53 @@ export async function handleAgentJobs(request, env, runner) {
   await expire(env, runner.ownerId);
   if (path === '/api/runner/jobs/claim') {
     if (!Array.isArray(input.kinds) || input.kinds.length > 50 || input.kinds.some(kind => typeof kind !== 'string' || !/^[a-z][a-z0-9.-]{0,79}$/.test(kind))) return Response.json({ error: 'invalid_kinds' }, { status: 400 });
-    await env.DB.prepare('UPDATE runners SET supports_concurrency=? WHERE id=? AND owner_id=?').bind(input.supportsConcurrency===true?1:0,runner.id,runner.ownerId).run();
-    const lease = token();
-    const now = Date.now();
+    const supportsConcurrency = input.supportsConcurrency === true ? 1 : 0;
+    if (runner.supportsConcurrency !== supportsConcurrency) {
+      await env.DB.prepare('UPDATE runners SET supports_concurrency=? WHERE id=? AND owner_id=?')
+        .bind(supportsConcurrency, runner.id, runner.ownerId).run();
+    }
+    const canClaimAccountJob = input.kinds.some(kind => ['word-format.preview', 'opportunity.analyze', 'rup.analyze', 'knowledge.analyze', 'company-dossier.extract', 'feasibility.export-word', 'feasibility.extract-sources', 'feasibility.analyze', 'feasibility.generate-outline', 'feasibility.generate-parameters', 'feasibility.generate-content'].includes(kind));
+    if (canClaimAccountJob) await expireAccountJobs(env, runner.ownerId);
+    const kinds = JSON.stringify(input.kinds);
+    const idle = async () => {
+      const preference = await env.DB.prepare('SELECT interval_seconds FROM runner_poll_preferences WHERE owner_id=?').bind(runner.ownerId).first();
+      return Response.json({ job: null, pollAfterMs: (preference?.interval_seconds ?? 10) * 1000 });
+    };
     const selectedLocalModel = (await env.DB.prepare('SELECT model FROM local_model_selection WHERE owner_id=? AND active=1').bind(runner.ownerId).first())?.model || null;
-    const localReady = input.localModel===true && (!selectedLocalModel || input.localModelSelection===true);
+    const localReady = input.localModel===true && (!selectedLocalModel || input.localModelSelection===true) ? 1 : 0;
     const bidDocumentsReady = input.supportsBidDocuments === true ? 1 : 0;
     const requiresBidDocuments = "COALESCE(json_extract(payload_json,'$.bidDocumentRules'),0)=1 OR COALESCE(json_extract(payload_json,'$.technicalOnly'),0)=1 OR json_extract(payload_json,'$.bidDocument') IS NOT NULL";
-    if (input.kinds.some(kind => ['word-format.preview', 'opportunity.analyze', 'rup.analyze', 'knowledge.analyze', 'company-dossier.extract', 'feasibility.export-word', 'feasibility.extract-sources', 'feasibility.analyze', 'feasibility.generate-outline', 'feasibility.generate-parameters', 'feasibility.generate-content'].includes(kind))) {
-      await expireAccountJobs(env, runner.ownerId);
+    const matchingProjectJob = `owner_id=? AND state='queued' AND kind IN (SELECT value FROM json_each(?))
+      AND (COALESCE(json_extract(payload_json,'$.localRunner'),0)!=1 OR ?=1) AND (?=1 OR NOT (${requiresBidDocuments}))`;
+    const matchingAccountJob = `a.owner_id=? AND a.state='queued' AND a.kind IN (SELECT value FROM json_each(?))
+      AND ((a.kind!='opportunity.analyze' OR a.credential_id IS NOT NULL) AND COALESCE(json_extract(a.payload_json,'$.localRunner'),0)!=1 OR ?=1)`;
+    const projectArgs = [runner.ownerId, kinds, localReady, bidDocumentsReady];
+    const accountArgs = [runner.ownerId, kinds, localReady];
+    const queued = await env.DB.prepare(`SELECT 1 WHERE
+      EXISTS (SELECT 1 FROM jobs WHERE ${matchingProjectJob})
+      OR (?=1 AND EXISTS (SELECT 1 FROM account_jobs a WHERE ${matchingAccountJob}))`)
+      .bind(...projectArgs, canClaimAccountJob ? 1 : 0, ...accountArgs).first();
+    if (!queued) return idle();
+    const lease = token();
+    const now = Date.now();
+    const leaseArgs = [runner.id, await digest(lease), now + leaseDurationMs, new Date(now).toISOString()];
+    if (canClaimAccountJob) {
       const account = await env.DB.prepare(`UPDATE account_jobs SET state = 'running', runner_id = ?, lease_hash = ?, lease_expires_at = ?, updated_at = ?
-        WHERE id = (SELECT a.id FROM account_jobs a WHERE a.owner_id = ? AND a.state = 'queued' AND a.kind IN (SELECT value FROM json_each(?))
-          AND ((a.kind!='opportunity.analyze' OR a.credential_id IS NOT NULL) AND COALESCE(json_extract(a.payload_json,'$.localRunner'),0)!=1 OR ?=1)
+        WHERE id = (SELECT a.id FROM account_jobs a WHERE ${matchingAccountJob}
           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.owner_id = a.owner_id AND j.state = 'queued' AND j.kind IN (SELECT value FROM json_each(?)) AND (COALESCE(json_extract(j.payload_json,'$.localRunner'),0)!=1 OR ?=1) AND (?=1 OR NOT (${requiresBidDocuments.replaceAll('payload_json','j.payload_json')})) AND (j.created_at < a.created_at OR (j.created_at = a.created_at AND j.id < a.id)))
           ORDER BY a.created_at, a.id LIMIT 1) AND state = 'queued' RETURNING *`)
-        .bind(runner.id, await digest(lease), now + leaseDurationMs, new Date(now).toISOString(), runner.ownerId, JSON.stringify(input.kinds), localReady?1:0, JSON.stringify(input.kinds), localReady?1:0, bidDocumentsReady).first();
+        .bind(...leaseArgs, ...accountArgs, kinds, localReady, bidDocumentsReady).first();
       if (account) return Response.json({ job: accountView(account), lease, leaseDurationMs, localModel: selectedLocalModel });
     }
-    const row = await env.DB.prepare(`UPDATE jobs SET state = 'running', runner_id = ?, lease_hash = ?, lease_expires_at = ?, updated_at = ? WHERE id = (SELECT id FROM jobs WHERE owner_id = ? AND state = 'queued' AND kind IN (SELECT value FROM json_each(?)) AND (COALESCE(json_extract(payload_json,'$.localRunner'),0)!=1 OR ?=1) AND (?=1 OR NOT (${requiresBidDocuments})) ORDER BY created_at, id LIMIT 1) AND state = 'queued' RETURNING *`)
-      .bind(runner.id, await digest(lease), now + leaseDurationMs, new Date(now).toISOString(), runner.ownerId, JSON.stringify(input.kinds),localReady?1:0,bidDocumentsReady).first();
+    const row = await env.DB.prepare(`UPDATE jobs SET state = 'running', runner_id = ?, lease_hash = ?, lease_expires_at = ?, updated_at = ?
+      WHERE id = (SELECT id FROM jobs WHERE ${matchingProjectJob} ORDER BY created_at, id LIMIT 1) AND state = 'queued' RETURNING *`)
+      .bind(...leaseArgs, ...projectArgs).first();
     if (!row) {
-      const preference = await env.DB.prepare('SELECT interval_seconds FROM runner_poll_preferences WHERE owner_id=?').bind(runner.ownerId).first();
-      const pollAfterMs = (preference?.interval_seconds ?? 10) * 1000;
-      if (!input.kinds.some(kind => ['word-format.preview', 'opportunity.analyze', 'rup.analyze', 'knowledge.analyze', 'company-dossier.extract', 'feasibility.export-word', 'feasibility.extract-sources', 'feasibility.analyze', 'feasibility.generate-outline', 'feasibility.generate-parameters', 'feasibility.generate-content'].includes(kind))) return Response.json({ job: null, pollAfterMs });
-      const account = await env.DB.prepare("UPDATE account_jobs SET state = 'running', runner_id = ?, lease_hash = ?, lease_expires_at = ?, updated_at = ? WHERE id = (SELECT id FROM account_jobs WHERE owner_id = ? AND state = 'queued' AND kind IN (SELECT value FROM json_each(?)) AND ((kind!='opportunity.analyze' OR credential_id IS NOT NULL) AND COALESCE(json_extract(payload_json,'$.localRunner'),0)!=1 OR ?=1) ORDER BY created_at, id LIMIT 1) AND state = 'queued' RETURNING *").bind(runner.id, await digest(lease), now + leaseDurationMs, new Date(now).toISOString(), runner.ownerId, JSON.stringify(input.kinds), localReady?1:0).first();
-      return account ? Response.json({ job: accountView(account), lease, leaseDurationMs, localModel: selectedLocalModel }) : Response.json({ job: null, pollAfterMs });
+      if (!canClaimAccountJob) return idle();
+      const account = await env.DB.prepare(`UPDATE account_jobs SET state = 'running', runner_id = ?, lease_hash = ?, lease_expires_at = ?, updated_at = ?
+        WHERE id = (SELECT a.id FROM account_jobs a WHERE ${matchingAccountJob} ORDER BY a.created_at, a.id LIMIT 1) AND state = 'queued' RETURNING *`)
+        .bind(...leaseArgs, ...accountArgs).first();
+      return account ? Response.json({ job: accountView(account), lease, leaseDurationMs, localModel: selectedLocalModel }) : idle();
     }
     const job = view(row);
     if (job.kind === 'tender-chat.send') job.payload.history = await chatHistory(env, row);
